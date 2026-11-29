@@ -48,10 +48,11 @@ export interface Review {
   rating: number;
   comment: string | null;
   createdAt: string;
-  patient: { fullName: string };
+  patient: { firstName: string };
 }
 
-export const mobilePattern = /^\+[1-9]\d{7,14}$/;
+export const mobilePattern =
+  /^(?:(?:\+?20|0)?1[0125]\d{8}|\+[1-9]\d{7,14})$/;
 export const uuidPattern = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
 
 export function safeDestination(value: string | null): string {
@@ -59,12 +60,29 @@ export function safeDestination(value: string | null): string {
     return '/doctors';
   const parsed = new URL(value, 'http://cure.local');
   if (parsed.origin !== 'http://cure.local') return '/doctors';
-  if (parsed.pathname === '/doctors') return parsed.pathname + parsed.search;
-  if (parsed.pathname === '/favorites') return parsed.pathname;
-  if (parsed.pathname === '/appointments') return parsed.pathname + parsed.search;
-  const doctorId = parsed.pathname.split('/')[2];
-  return parsed.pathname === `/doctors/${doctorId}` &&
-    uuidPattern.test(doctorId)
-    ? parsed.pathname
-    : '/doctors';
+  if (
+    parsed.pathname === '/doctors' ||
+    parsed.pathname === '/appointments'
+  ) {
+    return parsed.pathname + parsed.search;
+  }
+  if (
+    parsed.pathname === '/favorites' ||
+    parsed.pathname === '/messages' ||
+    parsed.pathname === '/notifications' ||
+    parsed.pathname === '/doctor/schedule' ||
+    parsed.pathname === '/doctor/settlements'
+  ) {
+    return parsed.pathname;
+  }
+  const [, section, entityId] = parsed.pathname.split('/');
+  if (
+    (section === 'doctors' || section === 'calls') &&
+    entityId &&
+    parsed.pathname === `/${section}/${entityId}` &&
+    uuidPattern.test(entityId)
+  ) {
+    return parsed.pathname;
+  }
+  return '/doctors';
 }

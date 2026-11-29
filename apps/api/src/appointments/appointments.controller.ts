@@ -19,6 +19,7 @@ import {
   ApiOperation,
   ApiTags,
 } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { AppointmentStatus } from '@prisma/client';
 import { CurrentUser } from 'src/common/decorators/current-user.decorator';
 import { JwtAuthGuard } from 'src/common/guards/jwt-auth.guard';
@@ -41,6 +42,7 @@ type Actor = { id: string; role: Role };
 @ApiTags('Appointments')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, RolesGuard)
+@Throttle({ account: { ttl: 60_000, limit: 25 } })
 @Controller('appointments')
 export class AppointmentsController {
   constructor(private readonly appointmentsService: AppointmentsService) {}
@@ -157,6 +159,18 @@ export class AppointmentsController {
     return this.appointmentsService.updateAppointment(user.id, id, {
       status: AppointmentStatus.CANCELLED,
       cancelReason: dto.cancelReason,
+    });
+  }
+
+  @Post(':id/complete')
+  @Roles(Role.DOCTOR)
+  @ApiOperation({ summary: 'Mark an ended confirmed appointment completed' })
+  completeAppointment(
+    @CurrentUser() user: Actor,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.appointmentsService.updateAppointment(user.id, id, {
+      status: AppointmentStatus.COMPLETED,
     });
   }
 }

@@ -44,7 +44,7 @@ export async function GET(request: NextRequest, context: Context) {
         rating,
         comment,
         createdAt,
-        patient: { fullName: patient.fullName },
+        patient: { firstName: patient.firstName },
       })),
       meta: payload.meta,
     });

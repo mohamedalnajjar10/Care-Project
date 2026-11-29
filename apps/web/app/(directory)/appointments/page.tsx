@@ -12,7 +12,8 @@ export const metadata: Metadata = { title: 'My appointments' };
 export default async function AppointmentsPage({
   searchParams,
 }: PageProps<'/appointments'>) {
-  const raw = (await searchParams).page;
+  const params = await searchParams;
+  const raw = params.page;
   const requested = typeof raw === 'string' ? Number(raw) : 1;
   const page =
     Number.isSafeInteger(requested) && requested > 0 && requested <= 10_000
@@ -26,5 +27,16 @@ export default async function AppointmentsPage({
   const role = await sessionRole();
   const restricted =
     role !== undefined && role !== 'PATIENT' && role !== 'DOCTOR';
-  return <AppointmentList key={page} page={page} restricted={restricted} />;
+  const hasPaymobReturn =
+    typeof params.success === 'string' ||
+    typeof params.pending === 'string' ||
+    typeof params.merchant_order_id === 'string';
+  return (
+    <AppointmentList
+      key={`${page}:${hasPaymobReturn ? 'return' : 'list'}`}
+      page={page}
+      restricted={restricted}
+      verifyingReturn={hasPaymobReturn}
+    />
+  );
 }

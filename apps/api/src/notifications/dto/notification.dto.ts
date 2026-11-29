@@ -1,9 +1,9 @@
-import { NotificationType } from '@prisma/client';
+import { NotificationType, type Prisma } from '@prisma/client';
 
 export class CreateNotificationDto {
-    userId: string;
-    type: NotificationType;
-    title: string;
-    message: string;
-    data?: any;
+  userId: string;
+  type: NotificationType;
+  title: string;
+  message: string;
+  data?: Prisma.InputJsonObject;
 }

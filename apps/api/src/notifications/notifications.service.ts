@@ -1,4 +1,4 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CreateNotificationDto } from './dto/notification.dto';
 import { NotificationsGateway } from './notifications.gateway';
@@ -10,11 +10,8 @@ export class NotificationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly notificationsGateway: NotificationsGateway,
-  ) { }
+  ) {}
 
-  /**
-   * Create and send notification
-   */
   async createNotification(dto: CreateNotificationDto) {
     const notification = await this.prisma.notification.create({
       data: {
@@ -22,35 +19,33 @@ export class NotificationsService {
         type: dto.type,
         title: dto.title,
         message: dto.message,
-        data: dto.data || {},
+        data: dto.data ?? {},
       },
     });
-
-    // Send via WebSocket
-    this.notificationsGateway.sendNotificationToUser(dto.userId, notification);
-
-    this.logger.log(`Notification created and sent: ${notification.id} to user ${dto.userId}`);
-
+    try {
+      this.notificationsGateway.sendNotificationToUser(
+        dto.userId,
+        notification,
+      );
+    } catch {
+      this.logger.warn(
+        'Stored notification could not be delivered in real time.',
+      );
+    }
     return notification;
   }
 
-  /**
-   * Get user notifications
-   */
-  async getUserNotifications(userId: string, page: number = 1, limit: number = 20) {
-    const skip = (page - 1) * limit;
-
+  async getUserNotifications(userId: string, page = 1, limit = 20) {
     const [notifications, total, unreadCount] = await Promise.all([
       this.prisma.notification.findMany({
         where: { userId },
-        orderBy: { createdAt: 'desc' },
-        skip,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * limit,
         take: limit,
       }),
       this.prisma.notification.count({ where: { userId } }),
       this.prisma.notification.count({ where: { userId, isRead: false } }),
     ]);
-
     return {
       data: notifications,
       meta: {
@@ -63,63 +58,41 @@ export class NotificationsService {
     };
   }
 
-  /**
-   * Mark notification as read
-   */
-  async markAsRead(userId: string, notificationId: string) {
-    const notification = await this.prisma.notification.findUnique({
-      where: { id: notificationId },
-    });
-
-    if (!notification || notification.userId !== userId) {
-      throw new Error('Notification not found');
-    }
-
-    return this.prisma.notification.update({
-      where: { id: notificationId },
-      data: { isRead: true, readAt: new Date() },
+  markAsRead(userId: string, notificationId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const ownerScope = { id: notificationId, userId };
+      await tx.notification.updateMany({
+        where: { ...ownerScope, isRead: false },
+        data: { isRead: true, readAt: new Date() },
+      });
+      const notification = await tx.notification.findUnique({
+        where: ownerScope,
+      });
+      if (!notification) throw new NotFoundException('Notification not found.');
+      return notification;
     });
   }
 
-  /**
-   * Mark all as read
-   */
   async markAllAsRead(userId: string) {
     await this.prisma.notification.updateMany({
       where: { userId, isRead: false },
       data: { isRead: true, readAt: new Date() },
     });
-
     return { message: 'All notifications marked as read' };
   }
 
-  /**
-   * Get unread count
-   */
   async getUnreadCount(userId: string) {
-    const count = await this.prisma.notification.count({
+    const unreadCount = await this.prisma.notification.count({
       where: { userId, isRead: false },
     });
-
-    return { unreadCount: count };
+    return { unreadCount };
   }
 
-  /**
-   * Delete notification
-   */
   async deleteNotification(userId: string, notificationId: string) {
-    const notification = await this.prisma.notification.findUnique({
-      where: { id: notificationId },
+    const { count } = await this.prisma.notification.deleteMany({
+      where: { id: notificationId, userId },
     });
-
-    if (!notification || notification.userId !== userId) {
-      throw new Error('Notification not found');
-    }
-
-    await this.prisma.notification.delete({
-      where: { id: notificationId },
-    });
-
+    if (!count) throw new NotFoundException('Notification not found.');
     return { message: 'Notification deleted' };
   }
 }

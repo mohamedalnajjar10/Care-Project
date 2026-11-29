@@ -1,67 +1,117 @@
-import { Injectable, Logger } from '@nestjs/common';
-import { PaymentStrategy } from './payment-strategy.interface';
+import {
+  BadRequestException,
+  Injectable,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Stripe from 'stripe';
 
+type StripeClient = InstanceType<typeof Stripe>;
+type StripeEvent = ReturnType<StripeClient['webhooks']['constructEvent']>;
+type StripeIntent = Awaited<
+  ReturnType<StripeClient['paymentIntents']['retrieve']>
+>;
+type StripeRefund = Omit<
+  Awaited<ReturnType<StripeClient['refunds']['retrieve']>>,
+  'lastResponse'
+>;
+
 @Injectable()
-export class StripeStrategy implements PaymentStrategy {
-    private readonly logger = new Logger(StripeStrategy.name);
-    private stripe: Stripe.Stripe;
+export class StripeStrategy {
+  private readonly stripe?: StripeClient;
 
-    constructor(private configService: ConfigService) {
-        const stripeSecretKey = this.configService.get<string>('STRIPE_SECRET_KEY');
-
-        if (!stripeSecretKey) {
-            throw new Error('STRIPE_SECRET_KEY is not defined in environment variables');
-        }
-
-        this.stripe = new Stripe(stripeSecretKey, {
-            // apiVersion: '2026-01-28.clover', 
-        });
+  constructor(private readonly config: ConfigService) {
+    const key = config.get<string>('STRIPE_SECRET_KEY');
+    if (key && /^(?:sk|rk)_test_/.test(key)) {
+      this.stripe = new Stripe(key, { timeout: 5_000, maxNetworkRetries: 0 });
     }
+  }
 
-    async createPayment(amount: number, currency: string, metadata: any): Promise<any> {
-        const paymentIntent = await this.stripe.paymentIntents.create({
-            amount: Math.round(amount * 100), // Convert to cents
-            currency: currency.toLowerCase(),
-            payment_method_types: ['card'],
-            metadata: {
-                appointmentId: metadata.appointmentId,
-            },
-        });
+  assertConfigured(): void {
+    this.client();
+  }
 
-        this.logger.log(`Stripe payment intent created: ${paymentIntent.id}`);
-
-        return {
-            paymentIntentId: paymentIntent.id,
-            clientSecret: paymentIntent.client_secret,
-            status: paymentIntent.status,
-        };
+  private client(): StripeClient {
+    if (
+      this.config.get('NODE_ENV') === 'production' ||
+      !this.stripe ||
+      !this.config.get<string>('STRIPE_WEBHOOK_SECRET') ||
+      this.config.get<string>('PAYMENTS_STRIPE_SANDBOX') !== 'true'
+    ) {
+      throw new ServiceUnavailableException('Sandbox checkout is unavailable.');
     }
+    return this.stripe;
+  }
 
-    async confirmPayment(paymentIntentId: string): Promise<any> {
-        const paymentIntent = await this.stripe.paymentIntents.retrieve(paymentIntentId);
+  createIntent(
+    paymentId: string,
+    amount: number,
+    currency: string,
+  ): Promise<StripeIntent> {
+    return this.client().paymentIntents.create(
+      {
+        amount,
+        currency: currency.toLowerCase(),
+        metadata: { curePaymentId: paymentId },
+      },
+      { idempotencyKey: `cure-sandbox-intent-${paymentId}` },
+    );
+  }
 
-        this.logger.log(`Stripe payment confirmed: ${paymentIntent.id}`);
+  readIntent(intentId: string): Promise<StripeIntent> {
+    return this.client().paymentIntents.retrieve(intentId);
+  }
 
-        return {
-            transactionId: paymentIntent.id,
-            status: paymentIntent.status,
-            chargeId: paymentIntent.latest_charge as string,
-        };
+  verifyEvent(body?: Buffer, signature?: string): StripeEvent {
+    const stripe = this.client();
+    if (!body || !signature) {
+      throw new BadRequestException('Missing Stripe event signature.');
     }
-
-    async refundPayment(chargeId: string, amount: number): Promise<any> {
-        const refund = await this.stripe.refunds.create({
-            charge: chargeId,
-            amount: Math.round(amount * 100),
-        });
-
-        this.logger.log(`Stripe refund created: ${refund.id}`);
-
-        return {
-            refundId: refund.id,
-            status: refund.status,
-        };
+    let event: StripeEvent;
+    try {
+      event = stripe.webhooks.constructEvent(
+        body,
+        signature,
+        this.config.getOrThrow<string>('STRIPE_WEBHOOK_SECRET'),
+      );
+    } catch {
+      throw new BadRequestException('Invalid Stripe event signature.');
     }
+    if (event.livemode) {
+      throw new BadRequestException('Expected a Stripe sandbox event.');
+    }
+    return event;
+  }
+
+  requestRefund(
+    intentId: string,
+    paymentId: string,
+    amount: number,
+  ): Promise<StripeRefund> {
+    return this.client().refunds.create(
+      {
+        payment_intent: intentId,
+        amount,
+        metadata: { curePaymentId: paymentId },
+      },
+      { idempotencyKey: `cure-sandbox-refund-${paymentId}` },
+    );
+  }
+
+  readRefund(refundId: string): Promise<StripeRefund> {
+    return this.client().refunds.retrieve(refundId);
+  }
+
+  async findRefund(
+    intentId: string,
+    paymentId: string,
+  ): Promise<StripeRefund | null> {
+    for await (const refund of this.client().refunds.list({
+      payment_intent: intentId,
+      limit: 100,
+    })) {
+      if (refund.metadata?.curePaymentId === paymentId) return refund;
+    }
+    return null;
+  }
 }

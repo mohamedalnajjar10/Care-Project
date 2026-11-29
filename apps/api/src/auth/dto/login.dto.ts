@@ -1,8 +1,12 @@
-import { IsNotEmpty, IsString, Matches } from "class-validator";
+import { IsNotEmpty, IsString, Matches, MaxLength } from 'class-validator';
+import { EGYPT_OR_E164_MOBILE_REGEX } from '../constants/auth.constants';
 
 export class LoginDto {
-    @IsString()
-    @IsNotEmpty()
-    @Matches(/^\+[1-9]\d{1,14}$/, { message: 'Mobile number must start with + and be in international format' })
-    mobile: string;
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(20)
+  @Matches(EGYPT_OR_E164_MOBILE_REGEX, {
+    message: 'Enter a valid Egyptian or international mobile number',
+  })
+  mobile: string;
 }

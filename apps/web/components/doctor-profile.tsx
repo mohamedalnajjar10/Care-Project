@@ -199,7 +199,7 @@ export function DoctorProfile({
                     {reviews.map((review) => (
                       <li key={review.id}>
                         <div>
-                          <strong>{review.patient.fullName}</strong>
+                          <strong>{review.patient.firstName}</strong>
                           <span className="rating">
                             <Star size={14} aria-hidden="true" />{' '}
                             {review.rating.toFixed(1)}

@@ -20,4 +20,4 @@ import { ConfigModule, ConfigService } from '@nestjs/config';
   providers: [NotificationsService, NotificationsGateway, PrismaService],
   exports: [NotificationsService, NotificationsGateway],
 })
-export class NotificationsModule { }
+export class NotificationsModule {}

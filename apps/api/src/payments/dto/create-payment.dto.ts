@@ -1,25 +1,16 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { PaymentMethod } from '@prisma/client';
-import { IsEnum, IsNotEmpty, IsNumber, IsString, IsUUID } from 'class-validator';
+import { Equals, IsUUID } from 'class-validator';
 
 export class CreatePaymentDto {
-    @ApiProperty({ example: 'uuid-of-appointment' })
-    @IsNotEmpty()
-    @IsUUID()
-    appointmentId: string;
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  appointmentId: string;
 
-    @ApiProperty({ enum: PaymentMethod })
-    @IsNotEmpty()
-    @IsEnum(PaymentMethod)
-    paymentMethod: PaymentMethod;
-
-    @ApiProperty({ example: 50.0 })
-    @IsNotEmpty()
-    @IsNumber()
-    amount: number;
-
-    @ApiProperty({ example: 'USD' })
-    @IsNotEmpty()
-    @IsString()
-    currency: string;
+  @ApiProperty({
+    enum: [PaymentMethod.VISA_CARD],
+    description: 'Sandbox card checkout',
+  })
+  @Equals(PaymentMethod.VISA_CARD)
+  paymentMethod: typeof PaymentMethod.VISA_CARD;
 }

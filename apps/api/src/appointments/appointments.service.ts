@@ -5,22 +5,29 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Cron } from '@nestjs/schedule';
 import {
   AppointmentStatus as State,
   NotificationType,
+  PaymentMethod,
+  PaymentStatus,
   Prisma,
 } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { minorUnits, refundAmount } from '../payments/payment-money';
+import { ChatService } from '../chat/chat.service';
+import { SettlementsService } from '../settlements/settlements.service';
 import { AppointmentQueryDto } from './dto/appointment-query.dto';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
 import { UpdateAppointmentDto } from './dto/update-appointment.dto';
 
 const slotLength = 30 * 60_000;
+const patientRefundWindow = 24 * 60 * 60_000;
 const activeStates: State[] = [
   State.PENDING,
   State.CONFIRMED,
@@ -58,6 +65,9 @@ const appointmentSelect = {
       currency: true,
       status: true,
       paymentMethod: true,
+      refundAmount: true,
+      refundedAt: true,
+      completedAt: true,
     },
   },
 } satisfies Prisma.AppointmentSelect;
@@ -82,6 +92,8 @@ export class AppointmentsService {
     private readonly prisma: PrismaService,
     private readonly notificationsService: NotificationsService,
     private readonly config: ConfigService,
+    @Optional() private readonly settlements?: SettlementsService,
+    @Optional() private readonly chat?: ChatService,
   ) {}
 
   private setting(key: string, fallback: number, max: number) {
@@ -338,7 +350,7 @@ export class AppointmentsService {
           expiresAt,
           notes,
           quotedAmount: doctor.consultationFee,
-          quotedCurrency: 'USD',
+          quotedCurrency: 'EGP',
           idempotencyKey,
           requestHash: idempotencyKey ? hash : undefined,
         },
@@ -511,22 +523,31 @@ export class AppointmentsService {
 
   @Cron('0 * * * * *', { waitForCompletion: true })
   async expirePendingAppointments() {
-    const due = await this.prisma.slotReservation.findMany({
-      where: {
-        appointment: {
-          status: State.PENDING,
-          expiresAt: { lte: await this.now(this.prisma) },
+    const [{ acquired }] = await this.prisma.$queryRaw<
+      { acquired: bigint | number | null }[]
+    >`SELECT GET_LOCK(CONCAT(DATABASE(), ':cure-expire-pending-appointments'), 0) AS acquired`;
+    if (Number(acquired) !== 1) return;
+    try {
+      const due = await this.prisma.slotReservation.findMany({
+        where: {
+          appointment: {
+            status: State.PENDING,
+            expiresAt: { lte: await this.now(this.prisma) },
+          },
         },
-      },
-      orderBy: [{ appointment: { expiresAt: 'asc' } }, { slotId: 'asc' }],
-      take: 100,
-      select: { slotId: true },
-    });
-    for (const { slotId } of due) {
-      await this.write(async (tx) => {
-        await this.lockSlots(tx, slotId);
-        await this.expireReservation(tx, slotId, await this.now(tx));
+        orderBy: [{ appointment: { expiresAt: 'asc' } }, { slotId: 'asc' }],
+        take: 100,
+        select: { slotId: true },
       });
+      for (const { slotId } of due) {
+        await this.write(async (tx) => {
+          await this.lockSlots(tx, slotId);
+          await this.expireReservation(tx, slotId, await this.now(tx));
+        });
+      }
+    } finally {
+      await this.prisma
+        .$queryRaw`SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':cure-expire-pending-appointments'))`;
     }
   }
 
@@ -720,6 +741,31 @@ export class AppointmentsService {
           'Only a confirmed appointment that has ended can be completed.',
         );
       }
+      const outsideRefundWindow =
+        current.appointmentDate.getTime() - now.getTime() >=
+        patientRefundWindow;
+      const payment = current.payment;
+      const paid = payment?.status === PaymentStatus.COMPLETED;
+      if (target && !doctor && paid && !outsideRefundWindow) {
+        throw this.conflict(
+          'RESCHEDULE_WINDOW_CLOSED',
+          'Paid appointments cannot be rescheduled by the patient in the last 24 hours.',
+        );
+      }
+      if (
+        dto.status === State.CANCELLED &&
+        paid &&
+        (doctor || outsideRefundWindow)
+      ) {
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: {
+            status: PaymentStatus.REFUND_PENDING,
+            refundAmount: refundAmount(payment.amount, doctor ? 100 : 70),
+            refundRequestedAt: now,
+          },
+        });
+      }
       if (target) {
         const fresh = await tx.appointmentSlot.findUniqueOrThrow({
           where: { id: target.id },
@@ -787,62 +833,258 @@ export class AppointmentsService {
     return updated.appointment;
   }
 
-  async confirmAppointment(id: string, transactionId: string) {
-    const updated = await this.write(async (tx) => {
-      const initial = await tx.appointment.findUnique({
-        where: { id },
-        select: { patientId: true },
+  reserveSandboxPayment(patientId: string, appointmentId: string) {
+    return this.reserveQuotedPayment(
+      patientId,
+      appointmentId,
+      PaymentMethod.VISA_CARD,
+    );
+  }
+
+  reservePaymobPayment(patientId: string, appointmentId: string) {
+    return this.reserveQuotedPayment(
+      patientId,
+      appointmentId,
+      PaymentMethod.PAYMOB,
+    );
+  }
+
+  private async reserveQuotedPayment(
+    patientId: string,
+    appointmentId: string,
+    method: PaymentMethod,
+  ) {
+    return this.write(async (tx) => {
+      const initial = await tx.appointment.findFirst({
+        where: { id: appointmentId, patientId },
+        select: { id: true },
       });
       if (!initial) throw new NotFoundException('Appointment not found.');
-      await this.lockPatient(tx, initial.patientId);
+      await this.lockPatient(tx, patientId);
       const current = await tx.appointment.findUniqueOrThrow({
-        where: { id },
-        select: appointmentSelect,
+        where: { id: appointmentId },
+        select: {
+          slotId: true,
+          status: true,
+          expiresAt: true,
+          appointmentDate: true,
+          quotedAmount: true,
+          quotedCurrency: true,
+        },
       });
-      if (current.slotId)
+      if (!current.slotId) {
         throw this.conflict(
           'CHECKOUT_NOT_AVAILABLE',
-          'Checkout is not available for this booking.',
+          'This booking has no published slot.',
         );
-      if (current.status === State.CONFIRMED)
-        return { appointment: current, changed: false };
-      const payment = await tx.payment.findUnique({
-        where: { appointmentId: id },
-        select: { status: true, transactionId: true },
+      }
+      await this.lockSlots(tx, current.slotId);
+      const now = await this.now(tx);
+      const reservation = await tx.slotReservation.findUnique({
+        where: { slotId: current.slotId },
+        select: { appointmentId: true },
       });
       if (
         current.status !== State.PENDING ||
-        payment?.status !== 'COMPLETED' ||
-        payment.transactionId !== transactionId
+        !current.expiresAt ||
+        current.expiresAt <= now ||
+        current.appointmentDate <= now ||
+        reservation?.appointmentId !== appointmentId
       ) {
         throw this.conflict(
-          'BOOKING_NOT_CONFIRMABLE',
-          'This booking cannot be confirmed.',
+          'BOOKING_CLOSED',
+          'This booking is no longer payable.',
         );
       }
-      return {
-        appointment: await tx.appointment.update({
-          where: { id },
-          data: { status: State.CONFIRMED },
-          select: appointmentSelect,
-        }),
-        changed: true,
-      };
+      if (
+        !current.quotedAmount ||
+        !current.quotedAmount.gt(0) ||
+        (current.quotedCurrency !== 'EGP' && current.quotedCurrency !== 'USD')
+      ) {
+        throw this.conflict(
+          'PAYMENT_QUOTE_REQUIRED',
+          'A valid booking quote is required.',
+        );
+      }
+      if (method === PaymentMethod.PAYMOB && current.quotedCurrency !== 'EGP') {
+        throw this.conflict(
+          'PAYMENT_QUOTE_REQUIRED',
+          'An Egyptian pound booking quote is required.',
+        );
+      }
+      const payment = await tx.payment.upsert({
+        where: { appointmentId },
+        update: {},
+        create: {
+          appointmentId,
+          amount: current.quotedAmount,
+          currency: current.quotedCurrency,
+          paymentMethod: method,
+          status: PaymentStatus.PROCESSING,
+        },
+        select: {
+          id: true,
+          amount: true,
+          currency: true,
+          status: true,
+          paymentMethod: true,
+          paymentIntentId: true,
+          completedAt: true,
+          paymobCheckoutUrl: true,
+        },
+      });
+      return { ...payment, expiresAt: current.expiresAt };
     });
-    if (updated.changed) {
-      await this.notify(
-        updated.appointment,
-        updated.appointment.doctorProfile.userId,
-        NotificationType.APPOINTMENT_CONFIRMED,
-        'Appointment confirmed',
-      );
-      await this.notify(
-        updated.appointment,
-        updated.appointment.patientId,
-        NotificationType.APPOINTMENT_CONFIRMED,
-        'Appointment confirmed',
-      );
-    }
-    return updated.appointment;
+  }
+
+  recordSandboxCapture(capture: {
+    paymentId: string;
+    intentId: string;
+    amountReceived: number;
+    currency: string;
+  }) {
+    return this.recordVerifiedCapture({
+      ...capture,
+      method: PaymentMethod.VISA_CARD,
+      orderId: capture.intentId,
+      transactionId: capture.intentId,
+    });
+  }
+
+  async recordPaymobCapture(capture: {
+    orderId: string;
+    transactionId: string;
+    amountReceived: number;
+    currency: string;
+  }) {
+    const payment = await this.prisma.payment.findUnique({
+      where: { paymobOrderId: capture.orderId },
+      select: { id: true },
+    });
+    if (!payment) return;
+    return this.recordVerifiedCapture({
+      ...capture,
+      method: PaymentMethod.PAYMOB,
+      paymentId: payment.id,
+    });
+  }
+
+  private async recordVerifiedCapture(capture: {
+    paymentId: string;
+    method: PaymentMethod;
+    orderId: string;
+    transactionId: string;
+    amountReceived: number;
+    currency: string;
+  }) {
+    const updated = await this.write(async (tx) => {
+      const initial = await tx.payment.findUnique({
+        where: { id: capture.paymentId },
+        select: {
+          appointmentId: true,
+          appointment: { select: { patientId: true } },
+        },
+      });
+      if (!initial) return null;
+      await this.lockPatient(tx, initial.appointment.patientId);
+      const appointment = await tx.appointment.findUniqueOrThrow({
+        where: { id: initial.appointmentId },
+        select: appointmentSelect,
+      });
+      await this.lockSlots(tx, appointment.slotId);
+      const payment = await tx.payment.findUniqueOrThrow({
+        where: { id: capture.paymentId },
+        select: {
+          amount: true,
+          currency: true,
+          status: true,
+          paymentMethod: true,
+          paymentIntentId: true,
+          paymobOrderId: true,
+          completedAt: true,
+        },
+      });
+      const orderId =
+        capture.method === PaymentMethod.PAYMOB
+          ? payment.paymobOrderId
+          : payment.paymentIntentId;
+      if (
+        payment.paymentMethod !== capture.method ||
+        orderId !== capture.orderId ||
+        minorUnits(payment.amount) !== capture.amountReceived ||
+        payment.currency !== capture.currency
+      ) {
+        throw this.conflict(
+          'PAYMENT_DETAILS_MISMATCH',
+          'Could not match the verified payment.',
+        );
+      }
+      if (payment.completedAt || payment.status !== PaymentStatus.PROCESSING)
+        return null;
+
+      const now = await this.now(tx);
+      if (appointment.slotId)
+        await this.expireReservation(tx, appointment.slotId, now);
+      const current = await tx.appointment.findUniqueOrThrow({
+        where: { id: appointment.id },
+        select: { status: true, expiresAt: true },
+      });
+      const reservation = await tx.slotReservation.findUnique({
+        where: { appointmentId: appointment.id },
+        select: { slotId: true },
+      });
+      const canConfirm =
+        current.status === State.PENDING &&
+        !!current.expiresAt &&
+        current.expiresAt > now &&
+        appointment.appointmentDate > now &&
+        !!appointment.slotId &&
+        reservation?.slotId === appointment.slotId;
+      await tx.payment.update({
+        where: { id: capture.paymentId },
+        data: {
+          transactionId: capture.transactionId,
+          completedAt: now,
+          status: canConfirm
+            ? PaymentStatus.COMPLETED
+            : PaymentStatus.REFUND_PENDING,
+          ...(canConfirm
+            ? {}
+            : { refundAmount: payment.amount, refundRequestedAt: now }),
+        },
+      });
+      if (!canConfirm) return null;
+      await this.settlements?.recordCaptureInTx(tx, {
+        paymentId: capture.paymentId,
+        appointmentId: appointment.id,
+        doctorProfileId: appointment.doctorProfileId,
+        clinicTimezone: appointment.doctorProfile.clinicTimezone,
+        currency: payment.currency,
+        amountMinor: capture.amountReceived,
+        occurredAt: now,
+      });
+      await this.chat?.ensureConversationInTx(tx, {
+        patientId: appointment.patientId,
+        doctorProfileId: appointment.doctorProfileId,
+      });
+      return tx.appointment.update({
+        where: { id: appointment.id },
+        data: { status: State.CONFIRMED, expiresAt: null },
+        select: appointmentSelect,
+      });
+    });
+    if (!updated) return;
+    await this.notify(
+      updated,
+      updated.doctorProfile.userId,
+      NotificationType.APPOINTMENT_CONFIRMED,
+      'Appointment confirmed',
+    );
+    await this.notify(
+      updated,
+      updated.patientId,
+      NotificationType.APPOINTMENT_CONFIRMED,
+      'Appointment confirmed',
+    );
   }
 }

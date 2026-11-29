@@ -7,6 +7,7 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { EGYPT_OR_E164_MOBILE_REGEX } from '../constants/auth.constants';
 
 export class RegisterDto {
   @IsString()
@@ -20,12 +21,14 @@ export class RegisterDto {
 
   @IsString()
   @IsNotEmpty()
-  @Matches(/^\+[1-9]\d{1,14}$/, {
-    message: 'Mobile number must start with + and be in international format',
+  @MaxLength(20)
+  @Matches(EGYPT_OR_E164_MOBILE_REGEX, {
+    message: 'Enter a valid Egyptian or international mobile number',
   })
   mobile: string;
 
   @IsOptional()
   @IsEmail({}, { message: 'Please provide a valid email address' })
+  @MaxLength(254)
   email?: string;
 }

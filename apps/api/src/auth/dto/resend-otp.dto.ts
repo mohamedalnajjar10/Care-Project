@@ -1,13 +1,15 @@
 import { OtpPurpose } from '@prisma/client';
-import { IsEnum, IsString, Matches } from 'class-validator';
+import { IsEnum, IsString, Matches, MaxLength } from 'class-validator';
+import { EGYPT_OR_E164_MOBILE_REGEX } from '../constants/auth.constants';
 
 export class ResendOtpDto {
-    @IsString()
-    @Matches(/^\+?[1-9]\d{7,14}$/, {
-        message: 'mobile must be a valid phone number',
-    })
-    mobile: string;
+  @IsString()
+  @MaxLength(20)
+  @Matches(EGYPT_OR_E164_MOBILE_REGEX, {
+    message: 'mobile must be a valid phone number',
+  })
+  mobile: string;
 
-    @IsEnum(OtpPurpose)
-    purpose: OtpPurpose;
+  @IsEnum(OtpPurpose)
+  purpose: OtpPurpose;
 }

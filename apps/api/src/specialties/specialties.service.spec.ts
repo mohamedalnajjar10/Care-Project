@@ -16,7 +16,6 @@ const mockPrismaService = {
 
 describe('SpecialtiesService', () => {
   let service: SpecialtiesService;
-  let prisma: PrismaService;
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -27,7 +26,6 @@ describe('SpecialtiesService', () => {
     }).compile();
 
     service = module.get<SpecialtiesService>(SpecialtiesService);
-    prisma = module.get<PrismaService>(PrismaService);
     jest.clearAllMocks();
   });
 
@@ -35,7 +33,10 @@ describe('SpecialtiesService', () => {
     it('should create a specialty successfully', async () => {
       const dto = { name: 'Cardiology', iconUrl: 'url' };
       mockPrismaService.specialty.findUnique.mockResolvedValue(null);
-      mockPrismaService.specialty.create.mockResolvedValue({ id: 'uuid', ...dto });
+      mockPrismaService.specialty.create.mockResolvedValue({
+        id: 'uuid',
+        ...dto,
+      });
 
       const result = await service.create(dto);
       expect(result.name).toEqual('Cardiology');
@@ -43,13 +44,17 @@ describe('SpecialtiesService', () => {
 
     it('should throw ConflictException if name exists', async () => {
       mockPrismaService.specialty.findUnique.mockResolvedValue({ id: 'uuid' });
-      await expect(service.create({ name: 'Cardiology' })).rejects.toThrow(ConflictException);
+      await expect(service.create({ name: 'Cardiology' })).rejects.toThrow(
+        ConflictException,
+      );
     });
   });
 
   describe('findAll', () => {
     it('should return paginated specialties', async () => {
-      mockPrismaService.specialty.findMany.mockResolvedValue([{ name: 'Cardio' }]);
+      mockPrismaService.specialty.findMany.mockResolvedValue([
+        { name: 'Cardio' },
+      ]);
       mockPrismaService.specialty.count.mockResolvedValue(1);
 
       const result = await service.findAll(1, 10);
@@ -64,7 +69,10 @@ describe('SpecialtiesService', () => {
       mockPrismaService.specialty.findUnique
         .mockResolvedValueOnce({ id: 'uuid', name: 'Cardiology' })
         .mockResolvedValueOnce(null);
-      mockPrismaService.specialty.update.mockResolvedValue({ id: 'uuid', ...dto });
+      mockPrismaService.specialty.update.mockResolvedValue({
+        id: 'uuid',
+        ...dto,
+      });
 
       const result = await service.update('uuid', dto);
       expect(result.name).toEqual('Neuro');
@@ -72,7 +80,9 @@ describe('SpecialtiesService', () => {
 
     it('should throw NotFoundException if not found', async () => {
       mockPrismaService.specialty.findUnique.mockResolvedValue(null);
-      await expect(service.update('uuid', {})).rejects.toThrow(NotFoundException);
+      await expect(service.update('uuid', {})).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 });

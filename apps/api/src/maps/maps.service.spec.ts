@@ -1,6 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { MapsService } from './maps.service';
-import { BadRequestException, InternalServerErrorException } from '@nestjs/common';
+import {
+  BadRequestException,
+  InternalServerErrorException,
+} from '@nestjs/common';
 import axios from 'axios';
 
 jest.mock('axios');
@@ -14,7 +17,7 @@ describe('MapsService', () => {
     }).compile();
 
     service = module.get<MapsService>(MapsService);
-    
+
     jest.clearAllMocks();
   });
 
@@ -39,7 +42,7 @@ describe('MapsService', () => {
         },
       };
 
-      (axios.get as jest.Mock).mockResolvedValue(mockResponse);
+      const getSpy = jest.spyOn(axios, 'get').mockResolvedValue(mockResponse);
 
       const result = await service.reverseGeocode(lat, lon);
 
@@ -54,7 +57,7 @@ describe('MapsService', () => {
         postalCode: undefined,
       });
 
-      expect(axios.get).toHaveBeenCalledWith(
+      expect(getSpy).toHaveBeenCalledWith(
         expect.any(String),
         expect.objectContaining({
           params: {
@@ -64,7 +67,7 @@ describe('MapsService', () => {
             'accept-language': 'en',
             addressdetails: 1,
           },
-        })
+        }),
       );
     });
 
@@ -96,28 +99,40 @@ describe('MapsService', () => {
       };
       (axios.get as jest.Mock).mockResolvedValue(mockResponse);
 
-      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(BadRequestException);
-      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow('Unable to resolve address from location');
+      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(
+        BadRequestException,
+      );
+      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(
+        'Unable to resolve address from location',
+      );
     });
 
     it('should throw InternalServerErrorException on Axios error', async () => {
       const axiosError = new Error('Network Error');
-      
+
       (axios.isAxiosError as jest.Mock).mockReturnValue(true);
       (axios.get as jest.Mock).mockRejectedValue(axiosError);
 
-      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(InternalServerErrorException);
-      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow('OpenStreetMap reverse geocoding failed');
+      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(
+        InternalServerErrorException,
+      );
+      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(
+        'OpenStreetMap reverse geocoding failed',
+      );
     });
 
     it('should throw InternalServerErrorException on generic error', async () => {
       const genericError = new Error('Something went wrong');
-      
+
       (axios.isAxiosError as jest.Mock).mockReturnValue(false);
       (axios.get as jest.Mock).mockRejectedValue(genericError);
 
-      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(InternalServerErrorException);
-      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow('Failed to communicate with map service');
+      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(
+        InternalServerErrorException,
+      );
+      await expect(service.reverseGeocode(lat, lon)).rejects.toThrow(
+        'Failed to communicate with map service',
+      );
     });
   });
 });

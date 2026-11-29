@@ -1,6 +1,6 @@
 # Care Project
 
-Cure's NestJS API uses Prisma, MySQL and Meilisearch. The local environment seeds synthetic accounts and a searchable doctor directory.
+Cure's NestJS API uses Prisma, MySQL, Meilisearch, and Redis. The local environment seeds synthetic accounts and a searchable doctor directory.
 
 ## Repository layout
 
@@ -24,11 +24,12 @@ npm run dev:setup
 npm run start:dev
 ```
 
-`dev:setup` copies `.env.example` to `.env` on the first run, starts the local MySQL and Meilisearch services, generates Prisma Client, applies existing migrations, and upserts the demo fixtures. It preserves existing `.env` settings and can be rerun. Earlier migrations use mixed-case MySQL table names, so the Compose server initializes its data directory with case-insensitive table names.
+`dev:setup` copies `.env.example` to `.env` on the first run, starts the local MySQL, Meilisearch, and Redis services, generates Prisma Client, applies existing migrations, and upserts the demo fixtures. It preserves existing `.env` settings and can be rerun. Earlier migrations use mixed-case MySQL table names, so the Compose server initializes its data directory with case-insensitive table names.
 
 - API at `http://localhost:3000/api/v1`
 - Swagger at `http://localhost:3000/api/v1/docs`
-- MySQL on `127.0.0.1:33306` and Meilisearch on `127.0.0.1:37700`
+- MySQL on `127.0.0.1:33306`, Meilisearch on `127.0.0.1:37700`, and Redis on `127.0.0.1:36379`
+- Liveness at `/api/v1/health` and database readiness at `/api/v1/ready`
 
 To use an existing MySQL database, set `DATABASE_URL` in the root `.env`, start
 search with `docker compose up -d --wait meilisearch`, and run the following commands
@@ -40,7 +41,7 @@ npm run prisma:generate
 npm run start:dev
 ```
 
-`dev:setup` and the integration tests target the isolated Compose database.
+`dev:setup` and the integration tests target the isolated Compose database. If `.env` predates Redis, add `REDIS_URL=redis://127.0.0.1:36379` or use that value for the test process.
 Use a distinct `MEILI_SEARCH_INDEX` for each MySQL database on the same
 Meilisearch server. After switching an existing environment to another
 database or restoring data, an admin can rebuild that environment's index
@@ -72,7 +73,7 @@ Request a code through `POST /api/v1/auth/sign-in` using one of the following sy
 | Doctor | +12025550102 |
 | Admin | +12025550103 |
 
-After sign-in, query `GET /api/v1/doctors/search?searchTerm=Morgan` with the access token. The Google, Stripe, and PayPal values in `.env.example` are placeholders for booting locally. Provider operations require sandbox credentials. Keep actual credentials in a local `.env` or in deployment secrets.
+After sign-in, query `GET /api/v1/doctors/search?searchTerm=Morgan` with the access token. The development defaults leave checkout disabled. Keep provider credentials in a local `.env` or in deployment secrets.
 
 For other environments, configure `JWT_ACCESS_SECRET` for both HTTP and Socket.IO and set a distinct `JWT_REFRESH_SECRET`. Replace any legacy notification setting named `JWT_SECRET` with the shared access-token secret.
 
@@ -100,3 +101,21 @@ The API build writes to `apps/api/dist/`. Run `npm run start:prod` after a succe
 ## Use Codex for the next feature
 
 Open the repository as a Codex project. Codex reads the root `AGENTS.md` at task start. For a new feature, provide the intended behavior, acceptance scenarios, and the Figma frame when applicable. If you use Codex Local Environments, use `npm ci` followed by `npm run dev:setup` as the worktree setup commands after selecting Node 22.
+
+### Verify the production web build
+
+```sh
+npm run check
+npm run web:build
+npm test --workspace=cure-web
+```
+
+The Web HTTP tests start the built Next.js server against a local stub API and cover the browser-facing payment boundary and security headers.
+
+### Payment and deployment settings
+
+- Set `PAYMENTS_STRIPE_SANDBOX=true` with a Stripe test key and a webhook signing secret to exercise sandbox checkout outside production.
+- Paymob checkout uses the `PAYMOB_*` settings in `.env.example` and is enabled by `PAYMENTS_PAYMOB=true`. The configured callback URL must point to `/api/v1/payments/webhooks/paymob`. Use a test integration when running outside production. Verify the Cure account's collection, refund, and payout capabilities before live activation.
+- Quote prices in EGP for new bookings. Stored quotes from earlier bookings retain their original currency. Paymob checkout requires an EGP quote and billing name, email, and phone from the patient's account.
+- For the refresh-token migration, pause auth traffic while applying migrations and replacing the API instances. The existing raw-token values are converted to SHA-256 hashes, and the upgraded API can refresh the existing cookies.
+- Production needs a shared `REDIS_URL`. For rate limits behind the web BFF, configure the ingress to replace the header named by `CURE_CLIENT_IP_HEADER` with the connecting address, and set the same `CURE_RATE_CLIENT_IP_SECRET` in the web and API environments.

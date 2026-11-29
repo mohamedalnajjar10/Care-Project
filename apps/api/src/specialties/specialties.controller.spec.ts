@@ -6,7 +6,6 @@ import { UpdateSpecialtyDto } from './dto/update-specialty.dto';
 
 describe('SpecialtiesController', () => {
   let controller: SpecialtiesController;
-  let service: SpecialtiesService;
 
   // Mock for SpecialtiesService
   const mockSpecialtiesService = {
@@ -28,7 +27,6 @@ describe('SpecialtiesController', () => {
     }).compile();
 
     controller = module.get<SpecialtiesController>(SpecialtiesController);
-    service = module.get<SpecialtiesService>(SpecialtiesService);
 
     // Reset mocks before each test
     jest.clearAllMocks();
@@ -47,7 +45,7 @@ describe('SpecialtiesController', () => {
       await controller.findAll({});
 
       // Assert
-      expect(service.findAll).toHaveBeenCalledWith(1, 10);
+      expect(mockSpecialtiesService.findAll).toHaveBeenCalledWith(1, 10);
     });
 
     it('should pass the pagination DTO to the service', async () => {
@@ -56,7 +54,7 @@ describe('SpecialtiesController', () => {
 
       await controller.findAll({ page: 2, limit: 25 });
 
-      expect(service.findAll).toHaveBeenCalledWith(2, 25);
+      expect(mockSpecialtiesService.findAll).toHaveBeenCalledWith(2, 25);
     });
 
     it('should return the result from the service', async () => {
@@ -85,7 +83,7 @@ describe('SpecialtiesController', () => {
       await controller.create(dto);
 
       // Assert
-      expect(service.create).toHaveBeenCalledWith(dto);
+      expect(mockSpecialtiesService.create).toHaveBeenCalledWith(dto);
     });
   });
 
@@ -100,7 +98,7 @@ describe('SpecialtiesController', () => {
       await controller.update(id, dto);
 
       // Assert
-      expect(service.update).toHaveBeenCalledWith(id, dto);
+      expect(mockSpecialtiesService.update).toHaveBeenCalledWith(id, dto);
     });
   });
 
@@ -114,7 +112,7 @@ describe('SpecialtiesController', () => {
       await controller.remove(id);
 
       // Assert
-      expect(service.remove).toHaveBeenCalledWith(id);
+      expect(mockSpecialtiesService.remove).toHaveBeenCalledWith(id);
     });
   });
 });

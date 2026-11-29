@@ -1,4 +1,4 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
@@ -9,6 +9,10 @@ import { App } from 'supertest/types';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
+import { RedisService } from '../src/redis/redis.service';
+import { SharedRateLimitStorage } from '../src/redis/rate-limit.storage';
+import { configureSocketAdapter } from '../src/redis/socket.adapter';
+import { NotificationsService } from '../src/notifications/notifications.service';
 import { SmsService } from '../src/sms/sms.service';
 import { AppointmentsService } from '../src/appointments/appointments.service';
 
@@ -37,6 +41,7 @@ describe('Care API (e2e)', () => {
     }
     app = moduleFixture.createNestApplication();
     apiPrefix = '/' + configureApp(app);
+    await configureSocketAdapter(app);
     await app.listen(0, '127.0.0.1');
   }, 30_000);
 
@@ -49,6 +54,93 @@ describe('Care API (e2e)', () => {
     await server.get(apiPrefix).expect(200, 'Hello World!');
     await server.get(`${apiPrefix}/docs-json`).expect(200);
   });
+
+  it('shares rate-limit counters across independent Redis connections', async () => {
+    const client = app.get(RedisService).client;
+    if (!client) throw new Error('E2E tests require the local Redis instance.');
+    const replica = client.duplicate();
+    await replica.connect();
+    const key = randomUUID();
+    try {
+      const first = new SharedRateLimitStorage(client);
+      const second = new SharedRateLimitStorage(replica);
+      await expect(
+        first.increment(key, 60_000, 2, 60_000, 'test'),
+      ).resolves.toMatchObject({ totalHits: 1, isBlocked: false });
+      await expect(
+        second.increment(key, 60_000, 2, 60_000, 'test'),
+      ).resolves.toMatchObject({ totalHits: 2, isBlocked: false });
+      await expect(
+        first.increment(key, 60_000, 2, 60_000, 'test'),
+      ).resolves.toMatchObject({ totalHits: 3, isBlocked: true });
+    } finally {
+      replica.disconnect();
+      await client.del(`cure:limit:test:${key}`);
+    }
+  });
+
+  it('delivers notifications and disconnects suspended accounts across API replicas', async () => {
+    const module = await Test.createTestingModule({
+      imports: [AppModule],
+    }).compile();
+    const replica = module.createNestApplication();
+    configureApp(replica);
+    await configureSocketAdapter(replica);
+    await replica.listen(0, '127.0.0.1');
+    const prisma = app.get(PrismaService);
+    const patient = await prisma.user.create({
+      data: { fullName: 'Socket Patient' },
+    });
+    const admin = await prisma.user.create({
+      data: { fullName: 'Socket Admin', role: 'ADMIN' },
+    });
+    const secret = app
+      .get(ConfigService)
+      .getOrThrow<string>('JWT_ACCESS_SECRET');
+    const token = (id: string) =>
+      app.get(JwtService).sign({ sub: id }, { secret, expiresIn: '5m' });
+    const socket = io(`${await replica.getUrl()}/notifications`, {
+      auth: { token: token(patient.id) },
+      autoConnect: false,
+      reconnection: false,
+    });
+    try {
+      const subscribed = new Promise<void>((resolve, reject) => {
+        socket.once('subscribed', () => resolve());
+        socket.once('connect_error', reject);
+        socket.once('connect', () => socket.emit('subscribe'));
+      });
+      socket.connect();
+      await subscribed;
+      const delivered = new Promise<unknown>((resolve) =>
+        socket.once('notification', resolve),
+      );
+      const notification = await app
+        .get(NotificationsService)
+        .createNotification({
+          userId: patient.id,
+          type: 'APPOINTMENT_CONFIRMED',
+          title: 'Example',
+          message: 'Example',
+        });
+      await expect(delivered).resolves.toEqual({ id: notification.id });
+      const disconnected = new Promise<void>((resolve) =>
+        socket.once('disconnect', () => resolve()),
+      );
+      await request(app.getHttpServer())
+        .patch(`${apiPrefix}/user/update/${patient.id}`)
+        .set('Authorization', `Bearer ${token(admin.id)}`)
+        .send({ isActive: false })
+        .expect(200);
+      await disconnected;
+    } finally {
+      socket.disconnect();
+      await replica.close();
+      await prisma.user.deleteMany({
+        where: { id: { in: [patient.id, admin.id] } },
+      });
+    }
+  }, 20_000);
 
   it('enforces slot ownership, concurrent holds, idempotency and expiration', async () => {
     const prisma = app.get(PrismaService);
@@ -290,6 +382,152 @@ describe('Care API (e2e)', () => {
     }
   }, 30_000);
 
+  it('preserves first read time and scopes notification mutations to their owner', async () => {
+    const prisma = app.get(PrismaService);
+    const owner = await prisma.user.create({
+      data: { fullName: 'Notification Owner' },
+    });
+    const outsider = await prisma.user.create({
+      data: { fullName: 'Other User' },
+    });
+    const token = (id: string) => {
+      const secret = app
+        .get(ConfigService)
+        .getOrThrow<string>('JWT_ACCESS_SECRET');
+      return `Bearer ${app.get(JwtService).sign({ sub: id }, { secret, expiresIn: '5m' })}`;
+    };
+    try {
+      const notification = await prisma.notification.create({
+        data: {
+          userId: owner.id,
+          title: 'Example',
+          message: 'Example',
+          type: 'APPOINTMENT_CONFIRMED',
+        },
+      });
+      const url = `${apiPrefix}/notifications/${notification.id}`;
+      const server = request(app.getHttpServer());
+      await server
+        .patch(`${url}/read`)
+        .set('Authorization', token(outsider.id))
+        .expect(404);
+      await server
+        .delete(url)
+        .set('Authorization', token(outsider.id))
+        .expect(404);
+      const first = await server
+        .patch(`${url}/read`)
+        .set('Authorization', token(owner.id))
+        .expect(200);
+      await server
+        .patch(`${url}/read`)
+        .set('Authorization', token(owner.id))
+        .expect(200, first.body as object);
+      const racing = await Promise.all([
+        server.patch(`${url}/read`).set('Authorization', token(owner.id)),
+        server.delete(url).set('Authorization', token(owner.id)),
+      ]);
+      expect([200, 404]).toContain(racing[0].status);
+      expect(racing[1].status).toBe(200);
+      await server
+        .patch(`${url}/read`)
+        .set('Authorization', token(owner.id))
+        .expect(404);
+    } finally {
+      await prisma.user.deleteMany({
+        where: { id: { in: [owner.id, outsider.id] } },
+      });
+    }
+  });
+
+  it('maintains the doctor aggregate during concurrent reviews and account removal', async () => {
+    const prisma = app.get(PrismaService);
+    const { doctor, admin, patients, specialty, profile } =
+      await prisma.$transaction(async (tx) => {
+        const doctor = await tx.user.create({
+          data: { fullName: 'Reviews Doctor', role: 'DOCTOR' },
+        });
+        const admin = await tx.user.create({
+          data: { fullName: 'Reviews Admin', role: 'ADMIN' },
+        });
+        const patients = await Promise.all(
+          ['Mona Example', 'Ali Example'].map((fullName) =>
+            tx.user.create({ data: { fullName } }),
+          ),
+        );
+        const specialty = await tx.specialty.create({
+          data: { name: randomUUID() },
+        });
+        const profile = await tx.doctorProfile.create({
+          data: {
+            userId: doctor.id,
+            specialtyId: specialty.id,
+            hospitalName: 'Test',
+            workingHours: '09:00–17:00',
+          },
+        });
+        await tx.appointment.createMany({
+          data: patients.map(({ id }) => ({
+            patientId: id,
+            doctorProfileId: profile.id,
+            appointmentDate: new Date(0),
+            status: 'COMPLETED',
+          })),
+        });
+        return { doctor, admin, patients, specialty, profile };
+      });
+    const token = (id: string) => {
+      const secret = app
+        .get(ConfigService)
+        .getOrThrow<string>('JWT_ACCESS_SECRET');
+      return `Bearer ${app.get(JwtService).sign({ sub: id }, { secret, expiresIn: '5m' })}`;
+    };
+    try {
+      const server = request(app.getHttpServer());
+      const path = `${apiPrefix}/reviews`;
+      await Promise.all(
+        patients.map((patient, index) =>
+          server
+            .post(path)
+            .set('Authorization', token(patient.id))
+            .send({ doctorProfileId: profile.id, rating: index ? 3 : 5 })
+            .expect(201)
+            .expect(({ body }) => expect(body).not.toHaveProperty('patient')),
+        ),
+      );
+      const where = { id: profile.id };
+      await expect(
+        prisma.doctorProfile.findUniqueOrThrow({ where }),
+      ).resolves.toMatchObject({ rating: 4, reviewsCount: 2 });
+      const listing = await server
+        .get(`${path}/doctor/${profile.id}`)
+        .set('Authorization', token(admin.id))
+        .expect(200);
+      const payload = listing.body as {
+        data: Array<{ patient: { firstName: string } }>;
+      };
+      expect(
+        payload.data
+          .map(({ patient }) => patient)
+          .sort((a, b) => a.firstName.localeCompare(b.firstName)),
+      ).toEqual([{ firstName: 'Ali' }, { firstName: 'Mona' }]);
+      await server
+        .delete(`${apiPrefix}/user/delete/${patients[0].id}`)
+        .set('Authorization', token(admin.id))
+        .expect(200);
+      await expect(
+        prisma.doctorProfile.findUniqueOrThrow({ where }),
+      ).resolves.toMatchObject({ rating: 3, reviewsCount: 1 });
+    } finally {
+      await prisma.user.deleteMany({
+        where: {
+          id: { in: [doctor.id, admin.id, ...patients.map(({ id }) => id)] },
+        },
+      });
+      await prisma.specialty.delete({ where: { id: specialty.id } });
+    }
+  });
+
   it('signs in a patient and searches for a seeded doctor', async () => {
     const server = request(app.getHttpServer());
     await server.get(`${apiPrefix}/auth/me`).expect(401);
@@ -401,6 +639,16 @@ describe('Care API (e2e)', () => {
       const { refreshToken } = (
         login.body as { tokens: { refreshToken: string } }
       ).tokens;
+      const stored = await prisma.refreshToken.findMany({
+        where: { userId: patient.id },
+      });
+      const expectedHash = createHash('sha256')
+        .update(refreshToken)
+        .digest('hex');
+      expect(stored.map(({ tokenHash }) => tokenHash)).toContain(expectedHash);
+      expect(stored.map(({ tokenHash }) => tokenHash)).not.toContain(
+        refreshToken,
+      );
       const rotations = await Promise.all([
         server.post(`${apiPrefix}/auth/refresh`).send({ refreshToken }),
         server.post(`${apiPrefix}/auth/refresh`).send({ refreshToken }),

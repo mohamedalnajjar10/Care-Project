@@ -1,7 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import type { AuthenticatedRequest } from 'src/common/interfaces/authenticated-request.interface';
 import { UserController } from './user.controller';
 import { UsersService } from './user.service';
 import { UserRole } from '@prisma/client';
+import type { CreateUserDto } from './dto/create-user.dto';
 
 const mockUsersService = {
   create: jest.fn(),
@@ -14,11 +16,10 @@ const mockUsersService = {
 
 describe('UserController', () => {
   let controller: UserController;
-  let service: UsersService;
 
   const mockRequest = {
     user: { id: 'req-user-id', role: UserRole.PATIENT },
-  };
+  } as AuthenticatedRequest;
 
   const mockUser = {
     id: 'user-123',
@@ -30,13 +31,10 @@ describe('UserController', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [UserController],
-      providers: [
-        { provide: UsersService, useValue: mockUsersService },
-      ],
+      providers: [{ provide: UsersService, useValue: mockUsersService }],
     }).compile();
 
     controller = module.get<UserController>(UserController);
-    service = module.get<UsersService>(UsersService);
     jest.clearAllMocks();
   });
 
@@ -46,12 +44,12 @@ describe('UserController', () => {
 
   describe('create', () => {
     it('should call service.create with correct DTO', async () => {
-      const dto = { fullName: 'Test', mobile: '+123456' };
+      const dto: CreateUserDto = { fullName: 'Test', mobile: '+201000000000' };
       mockUsersService.create.mockResolvedValue(mockUser);
 
-      const result = await controller.create(dto as any);
+      const result = await controller.create(dto);
       expect(result).toEqual(mockUser);
-      expect(service.create).toHaveBeenCalledWith(dto);
+      expect(mockUsersService.create).toHaveBeenCalledWith(dto);
     });
   });
 
@@ -63,12 +61,12 @@ describe('UserController', () => {
       const result = await controller.findAll({ page: 2, limit: 20 });
 
       expect(result).toEqual(paginatedResult);
-      expect(service.findAll).toHaveBeenCalledWith(2, 20);
+      expect(mockUsersService.findAll).toHaveBeenCalledWith(2, 20);
     });
 
     it('should use default pagination values if omitted', async () => {
       await controller.findAll({});
-      expect(service.findAll).toHaveBeenCalledWith(1, 10);
+      expect(mockUsersService.findAll).toHaveBeenCalledWith(1, 10);
     });
   });
 
@@ -79,7 +77,11 @@ describe('UserController', () => {
       const result = await controller.findByMobile('+201000', mockRequest);
 
       expect(result).toEqual(mockUser);
-      expect(service.findByMobile).toHaveBeenCalledWith('+201000', 'req-user-id', UserRole.PATIENT);
+      expect(mockUsersService.findByMobile).toHaveBeenCalledWith(
+        '+201000',
+        'req-user-id',
+        UserRole.PATIENT,
+      );
     });
   });
 
@@ -90,7 +92,11 @@ describe('UserController', () => {
       const result = await controller.findById('user-123', mockRequest);
 
       expect(result).toEqual(mockUser);
-      expect(service.findById).toHaveBeenCalledWith('user-123', 'req-user-id', UserRole.PATIENT);
+      expect(mockUsersService.findById).toHaveBeenCalledWith(
+        'user-123',
+        'req-user-id',
+        UserRole.PATIENT,
+      );
     });
   });
 
@@ -102,7 +108,12 @@ describe('UserController', () => {
       const result = await controller.update('user-123', dto, mockRequest);
 
       expect(result.fullName).toEqual('Updated');
-      expect(service.update).toHaveBeenCalledWith('user-123', dto, 'req-user-id', UserRole.PATIENT);
+      expect(mockUsersService.update).toHaveBeenCalledWith(
+        'user-123',
+        dto,
+        'req-user-id',
+        UserRole.PATIENT,
+      );
     });
   });
 
@@ -114,7 +125,11 @@ describe('UserController', () => {
       const result = await controller.remove('user-123', mockRequest);
 
       expect(result).toEqual(successMessage);
-      expect(service.remove).toHaveBeenCalledWith('user-123', 'req-user-id', UserRole.PATIENT);
+      expect(mockUsersService.remove).toHaveBeenCalledWith(
+        'user-123',
+        'req-user-id',
+        UserRole.PATIENT,
+      );
     });
   });
 });

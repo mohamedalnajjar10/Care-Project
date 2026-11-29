@@ -1,118 +1,83 @@
-import {
-    WebSocketGateway,
-    WebSocketServer,
-    SubscribeMessage,
-    OnGatewayConnection,
-    OnGatewayDisconnect,
-    ConnectedSocket,
-} from '@nestjs/websockets';
-import { Server, Socket } from 'socket.io';
-import { Logger } from '@nestjs/common';
+import { Logger, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
+import {
+  ConnectedSocket,
+  OnGatewayConnection,
+  OnGatewayInit,
+  SubscribeMessage,
+  WebSocketGateway,
+  WebSocketServer,
+  WsException,
+} from '@nestjs/websockets';
+import type { Notification } from '@prisma/client';
+import type { Namespace, Socket } from 'socket.io';
+import { PrismaService } from '../prisma/prisma.service';
+import { socketGatewayCors } from '../realtime/socket-cors';
+import {
+  type AuthenticatedSocketData,
+  authenticateSocketClient,
+  WsTicketService,
+} from '../realtime/ws-ticket.service';
 
 @WebSocketGateway({
-    cors: {
-        origin: (origin: string | undefined, callback: (error: null, allowed: boolean) => void) => {
-            const allowedOrigin = process.env.SOCKET_IO_CORS_ORIGIN || process.env.FRONTEND_URL || 'http://localhost:4200';
-            callback(null, !origin || origin === allowedOrigin);
-        },
-        credentials: true,
-    },
-    namespace: '/notifications',
+  ...socketGatewayCors(),
+  namespace: '/notifications',
 })
-export class NotificationsGateway implements OnGatewayConnection, OnGatewayDisconnect {
-    @WebSocketServer()
-    server: Server;
+export class NotificationsGateway
+  implements OnGatewayInit, OnGatewayConnection
+{
+  @WebSocketServer()
+  server: Namespace;
 
-    private readonly logger = new Logger(NotificationsGateway.name);
-    private userSockets: Map<string, Set<string>> = new Map();
+  private readonly logger = new Logger(NotificationsGateway.name);
 
-    constructor(private readonly jwtService: JwtService) { }
+  constructor(
+    private readonly jwt: JwtService,
+    private readonly prisma: PrismaService,
+    @Optional() private readonly wsTickets?: WsTicketService,
+  ) {}
 
-    async handleConnection(client: Socket) {
-        try {
-            const token: unknown = client.handshake.auth.token || client.handshake.headers.authorization;
+  afterInit(server: Namespace) {
+    server.use((client: Socket, next) => {
+      void authenticateSocketClient(
+        client,
+        this.jwt,
+        this.prisma,
+        this.wsTickets,
+      ).then(
+        () => next(),
+        () => next(new Error('Authentication required.')),
+      );
+    });
+  }
 
-            if (typeof token !== 'string' || !token) {
-                this.logger.warn(`Client ${client.id} connected without token`);
-                client.disconnect();
-                return;
-            }
-
-            const decoded = this.jwtService.verify<{ sub?: string; id?: string }>(
-                token.replace(/^Bearer /, ''),
-            );
-
-            const userId = decoded.sub || decoded.id;
-            if (!userId) {
-                client.disconnect();
-                return;
-            }
-            client.data.userId = userId;
-
-            // Track user connections - FIX: Check if exists before adding
-            if (!this.userSockets.has(userId)) {
-                this.userSockets.set(userId, new Set());
-            }
-
-            const userSocketSet = this.userSockets.get(userId);
-            if (userSocketSet) {
-                userSocketSet.add(client.id);
-            }
-
-            // Join user-specific room
-            client.join(`user:${userId}`);
-
-            this.logger.log(`Client ${client.id} connected for user ${userId}`);
-        } catch (error) {
-            this.logger.error(`Connection error: ${error.message}`);
-            client.disconnect();
-        }
+  async handleConnection(client: Socket) {
+    const { userId } = client.data as AuthenticatedSocketData;
+    if (!userId) {
+      client.disconnect(true);
+      return;
     }
+    await client.join(`user:${userId}`);
+  }
 
-    handleDisconnect(client: Socket) {
-        const userId = client.data.userId;
-        if (userId) {
-            const sockets = this.userSockets.get(userId);
-            if (sockets) {
-                sockets.delete(client.id);
-                if (sockets.size === 0) {
-                    this.userSockets.delete(userId);
-                }
-            }
-        }
-        this.logger.log(`Client ${client.id} disconnected`);
-    }
+  @SubscribeMessage('subscribe')
+  handleSubscribe(@ConnectedSocket() client: Socket) {
+    const { userId } = client.data as AuthenticatedSocketData;
+    if (!userId) throw new WsException('Authentication required.');
+    return { event: 'subscribed', data: { userId } };
+  }
 
-    @SubscribeMessage('subscribe')
-    handleSubscribe(@ConnectedSocket() client: Socket) {
-        const userId = client.data.userId;
-        this.logger.log(`User ${userId} subscribed to notifications`);
-        return { event: 'subscribed', data: { userId } };
-    }
+  disconnectUser(userId: string) {
+    this.server?.in(`user:${userId}`).disconnectSockets(true);
+  }
 
-    /**
-     * Send notification to specific user
-     */
-    sendNotificationToUser(userId: string, notification: any) {
-        this.server.to(`user:${userId}`).emit('notification', notification);
-        this.logger.log(`Notification sent to user ${userId}: ${notification.id}`);
-    }
-
-    /**
-     * Send notification to multiple users
-     */
-    sendNotificationToUsers(userIds: string[], notification: any) {
-        userIds.forEach((userId) => {
-            this.sendNotificationToUser(userId, notification);
-        });
-    }
-
-    /**
-     * Broadcast to all connected users
-     */
-    broadcastNotification(notification: any) {
-        this.server.emit('notification', notification);
-        this.logger.log(`Notification broadcasted: ${notification.id}`);
-    }
+  sendNotificationToUser(userId: string, notification: Notification) {
+    this.server
+      .to(`user:${userId}`)
+      .emit('notification', { id: notification.id });
+    this.logger.log({
+      event: 'notification_emitted',
+      notificationId: notification.id,
+    });
+  }
 }

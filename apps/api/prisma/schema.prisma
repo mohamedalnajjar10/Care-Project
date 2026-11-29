@@ -39,12 +39,15 @@ enum PaymentStatus {
   COMPLETED
   FAILED
   REFUNDED
+  REFUND_PENDING
+  REFUND_FAILED
 }
 
 enum PaymentMethod {
   PAYPAL
   VISA_CARD
   APPLE_PAY
+  PAYMOB
 }
 
 enum NotificationType {
@@ -55,6 +58,39 @@ enum NotificationType {
   PAYMENT_SUCCESS
   PAYMENT_FAILED
   REVIEW_RECEIVED
+  NEW_MESSAGE
+  INCOMING_CALL
+}
+
+enum MessageType {
+  TEXT
+  ATTACHMENT
+  SYSTEM
+}
+
+enum CallType {
+  AUDIO
+  VIDEO
+}
+
+enum CallStatus {
+  RINGING
+  ACTIVE
+  ENDED
+  MISSED
+}
+
+enum SettlementStatus {
+  DRAFT
+  APPROVED
+  PAID
+  FAILED
+}
+
+enum SettlementEntryType {
+  CAPTURE
+  REFUND
+  ADJUSTMENT
 }
 
 model User {
@@ -79,6 +115,10 @@ model User {
   patientAppointments Appointment[]      @relation("PatientAppointments")
   notifications       Notification[]
   reviews             Review[]
+  patientConversations Conversation[]    @relation("PatientConversations")
+  sentMessages        Message[]          @relation("SentMessages")
+  uploadedAttachments MessageAttachment[] @relation("UploadedAttachments")
+  initiatedCalls      CallSession[]      @relation("InitiatedCalls")
 
   @@index([mobile])
   @@index([email])
@@ -157,7 +197,7 @@ model OtpAttempt {
 
 model RefreshToken {
   id        String    @id @default(uuid())
-  token     String    @unique @db.VarChar(255)
+  tokenHash String    @unique @map("token") @db.VarChar(255)
   userId    String
   user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
   expiresAt DateTime
@@ -196,6 +236,9 @@ model DoctorProfile {
   appointments    Appointment[]
   appointmentSlots AppointmentSlot[]
   reviews         Review[]
+  settlements     DoctorSettlement[]
+  settlementEntries SettlementLedgerEntry[]
+  conversations   Conversation[]
   createdAt       DateTime         @default(now())
   updatedAt       DateTime         @updatedAt
 
@@ -233,6 +276,7 @@ model Appointment {
   notes           String?           @db.Text
   cancelReason    String?           @db.Text
   payment         Payment?
+  callSessions    CallSession[]
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
@@ -280,9 +324,16 @@ model Payment {
   paymentProviderId    String?       @db.VarChar(255)
   paymentProviderData  Json?
   failureReason        String?       @db.Text
+  refundAmount         Decimal?      @db.Decimal(10, 2)
+  refundRequestedAt    DateTime?
+  refundSubmittedAt    DateTime?
+  checkoutStartedAt    DateTime?
+  paymobOrderId        String?       @unique @db.VarChar(64)
+  paymobCheckoutUrl    String?       @db.Text
   refundTransactionId  String?       @db.VarChar(255)
   refundedAt           DateTime?
   completedAt          DateTime?
+  settlementEntries    SettlementLedgerEntry[]
   createdAt            DateTime      @default(now())
   updatedAt            DateTime      @updatedAt
 
@@ -322,4 +373,126 @@ model Notification {
   @@index([userId])
   @@index([userId, isRead])
   @@index([createdAt])
+}
+
+model DoctorSettlement {
+  id               String                  @id @default(uuid())
+  doctorProfileId  String
+  doctorProfile    DoctorProfile           @relation(fields: [doctorProfileId], references: [id], onDelete: Cascade)
+  periodYear       Int
+  periodMonth      Int
+  currency         String                  @default("EGP") @db.VarChar(3)
+  grossMinor       Int                     @default(0)
+  refundedMinor    Int                     @default(0)
+  retainedMinor    Int                     @default(0)
+  platformFeeMinor Int                     @default(0)
+  netPayoutMinor   Int                     @default(0)
+  status           SettlementStatus        @default(DRAFT)
+  payoutReference  String?                 @db.VarChar(128)
+  failureReason    String?                 @db.Text
+  approvedAt       DateTime?
+  paidAt           DateTime?
+  entries          SettlementLedgerEntry[]
+  createdAt        DateTime                @default(now())
+  updatedAt        DateTime                @updatedAt
+
+  @@unique([doctorProfileId, periodYear, periodMonth])
+  @@index([status, periodYear, periodMonth])
+}
+
+model SettlementLedgerEntry {
+  id                 String              @id @default(uuid())
+  settlementId       String
+  settlement         DoctorSettlement    @relation(fields: [settlementId], references: [id], onDelete: Cascade)
+  doctorProfileId    String
+  doctorProfile      DoctorProfile       @relation(fields: [doctorProfileId], references: [id], onDelete: Cascade)
+  paymentId          String
+  payment            Payment             @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  appointmentId      String
+  entryType          SettlementEntryType
+  currency           String              @default("EGP") @db.VarChar(3)
+  grossDeltaMinor    Int
+  refundDeltaMinor   Int
+  retainedDeltaMinor Int
+  feeDeltaMinor      Int
+  netDeltaMinor      Int
+  occurredAt         DateTime
+  createdAt          DateTime            @default(now())
+
+  @@unique([paymentId, entryType])
+  @@index([settlementId, occurredAt])
+  @@index([doctorProfileId, occurredAt])
+}
+
+model Conversation {
+  id              String              @id @default(uuid())
+  patientId       String
+  patient         User                @relation("PatientConversations", fields: [patientId], references: [id], onDelete: Cascade)
+  doctorProfileId String
+  doctorProfile   DoctorProfile       @relation(fields: [doctorProfileId], references: [id], onDelete: Cascade)
+  lastMessageAt   DateTime?
+  messages        Message[]
+  attachments     MessageAttachment[]
+  callSessions    CallSession[]
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  @@unique([patientId, doctorProfileId])
+  @@index([patientId, lastMessageAt])
+  @@index([doctorProfileId, lastMessageAt])
+}
+
+model Message {
+  id              String             @id @default(uuid())
+  conversationId  String
+  conversation    Conversation       @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId        String
+  sender          User               @relation("SentMessages", fields: [senderId], references: [id], onDelete: Cascade)
+  clientMessageId String             @db.VarChar(64)
+  type            MessageType        @default(TEXT)
+  body            String?            @db.Text
+  attachment      MessageAttachment?
+  createdAt       DateTime           @default(now())
+
+  @@unique([conversationId, senderId, clientMessageId])
+  @@index([conversationId, createdAt, id])
+}
+
+model MessageAttachment {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  uploaderId     String
+  uploader       User         @relation("UploadedAttachments", fields: [uploaderId], references: [id], onDelete: Cascade)
+  messageId      String?      @unique
+  message        Message?     @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  objectKey      String       @unique @db.VarChar(512)
+  fileName       String       @db.VarChar(255)
+  mimeType       String       @db.VarChar(128)
+  sizeBytes      Int
+  uploadedAt     DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId, uploaderId])
+}
+
+model CallSession {
+  id             String        @id @default(uuid())
+  appointmentId  String
+  appointment    Appointment   @relation(fields: [appointmentId], references: [id], onDelete: Cascade)
+  conversationId String?
+  conversation   Conversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  initiatedById  String
+  initiatedBy    User          @relation("InitiatedCalls", fields: [initiatedById], references: [id], onDelete: Cascade)
+  callType       CallType
+  status         CallStatus    @default(RINGING)
+  roomName       String        @unique @db.VarChar(128)
+  startedAt      DateTime?
+  endedAt        DateTime?
+  expiresAt      DateTime
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  @@index([appointmentId, status])
+  @@index([status, expiresAt])
 }
