@@ -1,0 +1,41 @@
+name: cure-local
+
+services:
+  mysql:
+    image: mysql:8.4
+    # Existing migrations use both DoctorProfile and doctorprofile.
+    command: ["--lower-case-table-names=1"]
+    environment:
+      MYSQL_DATABASE: care_dev
+      MYSQL_USER: care
+      MYSQL_PASSWORD: care-local
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    ports:
+      - "127.0.0.1:33306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysql", "-h", "127.0.0.1", "-u", "care", "-pcare-local", "care_dev", "-e", "SELECT 1"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.15.2
+    environment:
+      MEILI_ENV: development
+      MEILI_NO_ANALYTICS: "true"
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-care-local-meilisearch-key}
+    ports:
+      - "127.0.0.1:37700:7700"
+    volumes:
+      - meili-data:/meili_data
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:7700/health"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  mysql-data:
+  meili-data:

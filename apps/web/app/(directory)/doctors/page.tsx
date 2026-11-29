@@ -1,0 +1,21 @@
+import type { Metadata } from 'next';
+import { redirect } from 'next/navigation';
+import { Directory } from '../../../components/directory';
+import {
+  directoryHref,
+  parseDirectoryQuery,
+} from '../../../lib/directory-query';
+import { accessToken, refreshToken } from '../../../lib/server-api';
+
+export const metadata: Metadata = { title: 'Find a doctor' };
+
+export default async function DoctorsPage({
+  searchParams,
+}: PageProps<'/doctors'>) {
+  const query = parseDirectoryQuery(await searchParams);
+  const destination = directoryHref(query);
+  if (!(await accessToken()) && !(await refreshToken())) {
+    redirect(`/sign-in?next=${encodeURIComponent(destination)}`);
+  }
+  return <Directory key={destination} query={query} />;
+}

@@ -1,0 +1,417 @@
+import { randomInt, randomUUID } from 'node:crypto';
+import { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { io } from 'socket.io-client';
+import request from 'supertest';
+import { App } from 'supertest/types';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { AppModule } from '../src/app.module';
+import { configureApp } from '../src/app.setup';
+import { SmsService } from '../src/sms/sms.service';
+import { AppointmentsService } from '../src/appointments/appointments.service';
+
+describe('Care API (e2e)', () => {
+  const sendOtp = jest.fn<Promise<void>, [string, string]>();
+  let app: INestApplication<App>;
+  let apiPrefix: string;
+
+  beforeAll(async () => {
+    const moduleFixture = await Test.createTestingModule({
+      imports: [AppModule],
+    })
+      .overrideProvider(SmsService)
+      .useValue({ sendOtp })
+      .compile();
+
+    const config = moduleFixture.get(ConfigService);
+    const database = new URL(config.getOrThrow<string>('DATABASE_URL'));
+    if (
+      database.protocol !== 'mysql:' ||
+      database.host !== '127.0.0.1:33306' ||
+      database.pathname !== '/care_dev' ||
+      database.search
+    ) {
+      throw new Error('E2E tests require the local Care development database.');
+    }
+    app = moduleFixture.createNestApplication();
+    apiPrefix = '/' + configureApp(app);
+    await app.listen(0, '127.0.0.1');
+  }, 30_000);
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  it('serves the API and Swagger under the configured prefix', async () => {
+    const server = request(app.getHttpServer());
+    await server.get(apiPrefix).expect(200, 'Hello World!');
+    await server.get(`${apiPrefix}/docs-json`).expect(200);
+  });
+
+  it('enforces slot ownership, concurrent holds, idempotency and expiration', async () => {
+    const prisma = app.get(PrismaService);
+    const server = request(app.getHttpServer());
+    const jwt = app.get(JwtService);
+    const secret = app
+      .get(ConfigService)
+      .getOrThrow<string>('JWT_ACCESS_SECRET');
+    const token = (id: string) =>
+      `Bearer ${jwt.sign({ sub: id }, { secret, expiresIn: '5m' })}`;
+    const suffix = randomUUID();
+    const startsAt =
+      Math.ceil((Date.now() + 7 * 86_400_000) / 1_800_000) * 1_800_000;
+    const dates = Array.from({ length: 4 }, (_, index) =>
+      new Date(startsAt + index * 1_800_000).toISOString(),
+    );
+    const fixture = await prisma.$transaction(async (tx) => {
+      const createUser = (fullName: string, role: 'DOCTOR' | 'PATIENT') =>
+        tx.user.create({ data: { fullName, role, isVerified: true } });
+      const doctor = await createUser('Booking Doctor', 'DOCTOR');
+      const patient = await createUser('Booking Patient', 'PATIENT');
+      const other = await createUser('Other Booking Patient', 'PATIENT');
+      const specialty = await tx.specialty.create({
+        data: { name: `Booking ${suffix}` },
+      });
+      const profile = await tx.doctorProfile.create({
+        data: {
+          userId: doctor.id,
+          specialtyId: specialty.id,
+          hospitalName: 'Demo Clinic',
+          workingHours: '09:00–17:00',
+          consultationFee: 50,
+        },
+      });
+      return { doctor, patient, other, specialty, profile };
+    });
+    const { doctor, patient, other, profile, specialty } = fixture;
+    const auth = token(patient.id);
+    const doctorAuth = token(doctor.id);
+    const availability = `${apiPrefix}/doctors/${profile.id}/availability`;
+    const schedule = `${apiPrefix}/doctors/me/availability`;
+    const appointments = `${apiPrefix}/appointments`;
+    const reserve = (
+      slotId: string,
+      authorization = auth,
+      key = randomUUID(),
+    ) =>
+      server
+        .post(appointments)
+        .set('Authorization', authorization)
+        .set('Idempotency-Key', key)
+        .send({ slotId });
+    try {
+      await server.get(availability).expect(401);
+      await server
+        .post(schedule)
+        .set('Authorization', auth)
+        .send({ starts: dates })
+        .expect(403);
+      await server
+        .put(`${schedule}/settings`)
+        .set('Authorization', doctorAuth)
+        .send({ clinicTimezone: 'Africa/Cairo', bookingLeadTimeMinutes: 60 })
+        .expect(200);
+      await server
+        .post(schedule)
+        .set('Authorization', doctorAuth)
+        .send({ starts: dates })
+        .expect(201);
+      await server.get(schedule).set('Authorization', doctorAuth).expect(200);
+      const listing = await server
+        .get(availability)
+        .set('Authorization', auth)
+        .expect(200);
+      const { clinicTimezone, slots } = listing.body as {
+        clinicTimezone: string;
+        slots: { id: string }[];
+      };
+      expect(clinicTimezone).toBe('Africa/Cairo');
+      expect(slots).toHaveLength(4);
+      const [first, second, third, fourth] = slots.map(({ id }) => id);
+      const otherAuth = token(other.id);
+      const key = randomUUID();
+      const contenders = await Promise.all([
+        reserve(first, auth, key),
+        reserve(first, otherAuth, key),
+      ]);
+      expect(contenders.map(({ status }) => status).sort()).toEqual([201, 409]);
+      const winnerIndex = contenders.findIndex(({ status }) => status === 201);
+      const [winnerAuth, loserAuth] =
+        winnerIndex === 0 ? [auth, otherAuth] : [otherAuth, auth];
+      const winning = contenders[winnerIndex].body as {
+        appointment: { id: string; patient: Record<string, unknown> };
+      };
+      const bookingId = winning.appointment.id;
+      await server.get(appointments).expect(401);
+      await server
+        .get(appointments)
+        .set('Authorization', winnerAuth)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({
+            perspective: 'patient',
+            data: [{ id: bookingId }],
+          }),
+        );
+      await server
+        .get(appointments)
+        .set('Authorization', doctorAuth)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({
+            perspective: 'doctor',
+            data: [{ id: bookingId }],
+          }),
+        );
+      await server
+        .get(appointments)
+        .set('Authorization', loserAuth)
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ perspective: 'patient', data: [] }),
+        );
+      expect(Object.keys(winning.appointment.patient).sort()).toEqual([
+        'avatar',
+        'fullName',
+        'id',
+      ]);
+      const replay = await reserve(first, winnerAuth, key.toUpperCase()).expect(
+        201,
+      );
+      expect(replay.body).toMatchObject({
+        appointment: { id: bookingId, status: 'PENDING' },
+      });
+      await reserve(second, winnerAuth, key)
+        .expect(409)
+        .expect(({ body }) => {
+          expect(body).toMatchObject({ code: 'IDEMPOTENCY_KEY_REUSED' });
+        });
+      const capped = await Promise.all(
+        [second, third, fourth].map((id) => reserve(id, winnerAuth)),
+      );
+      expect(capped.map(({ status }) => status).sort()).toEqual([
+        201, 409, 409,
+      ]);
+      const blockedId = [second, third, fourth][
+        capped.findIndex(({ status }) => status === 201)
+      ];
+      await server
+        .delete(`${schedule}/${first}`)
+        .set('Authorization', doctorAuth)
+        .expect(409);
+      await server
+        .patch(`${appointments}/${bookingId}/patient`)
+        .set('Authorization', loserAuth)
+        .send({ slotId: fourth })
+        .expect(403);
+      await server
+        .patch(`${appointments}/${bookingId}/patient`)
+        .set('Authorization', winnerAuth)
+        .send({ slotId: blockedId })
+        .expect(409);
+      expect(
+        await prisma.slotReservation.findUnique({ where: { slotId: first } }),
+      ).toMatchObject({ appointmentId: bookingId });
+      await prisma.appointment.update({
+        where: { id: bookingId },
+        data: { expiresAt: new Date(0) },
+      });
+      const expiredReplay = await reserve(first, winnerAuth, key).expect(201);
+      expect(expiredReplay.body).toMatchObject({
+        appointment: { id: bookingId, status: 'EXPIRED' },
+        paymentRequired: false,
+      });
+      const reused = await reserve(first, loserAuth, key).expect(201);
+      expect(
+        (
+          await prisma.appointment.findUniqueOrThrow({
+            where: { id: bookingId },
+          })
+        ).status,
+      ).toBe('EXPIRED');
+      const {
+        appointment: { id: reusedId },
+      } = reused.body as { appointment: { id: string } };
+      const destination = [second, third, fourth].find(
+        (id) => id !== blockedId,
+      )!;
+      await server
+        .patch(`${appointments}/${reusedId}/reschedule`)
+        .set('Authorization', doctorAuth)
+        .send({ slotId: destination })
+        .expect(200);
+      expect(
+        await prisma.slotReservation.findUnique({ where: { slotId: first } }),
+      ).toBeNull();
+      await server
+        .post(`${appointments}/${reusedId}/cancel`)
+        .set('Authorization', loserAuth)
+        .send({})
+        .expect(201);
+      await server
+        .delete(`${schedule}/${destination}`)
+        .set('Authorization', doctorAuth)
+        .expect(200);
+      await prisma.appointment.updateMany({
+        where: { doctorProfileId: profile.id, status: 'PENDING' },
+        data: { expiresAt: new Date(0) },
+      });
+      await app.get(AppointmentsService).expirePendingAppointments();
+      expect(
+        await prisma.slotReservation.findUnique({
+          where: { slotId: blockedId },
+        }),
+      ).toBeNull();
+      await reserve(first, winnerAuth).expect(201);
+      await prisma.user.delete({ where: { id: doctor.id } });
+      expect(
+        await prisma.appointmentSlot.count({
+          where: { doctorProfileId: profile.id },
+        }),
+      ).toBe(0);
+      expect(
+        await prisma.appointment.count({
+          where: { doctorProfileId: profile.id },
+        }),
+      ).toBe(0);
+    } finally {
+      await prisma.appointment.deleteMany({
+        where: { doctorProfileId: profile.id },
+      });
+      await prisma.appointmentSlot.deleteMany({
+        where: { doctorProfileId: profile.id },
+      });
+      await prisma.user.deleteMany({
+        where: { id: { in: [doctor.id, patient.id, other.id] } },
+      });
+      await prisma.specialty.delete({ where: { id: specialty.id } });
+    }
+  }, 30_000);
+
+  it('signs in a patient and searches for a seeded doctor', async () => {
+    const server = request(app.getHttpServer());
+    await server.get(`${apiPrefix}/auth/me`).expect(401);
+
+    const prisma = app.get(PrismaService);
+    const mobile = `+999${randomInt(100_000_000, 1_000_000_000)}`;
+    const patient = await prisma.user.create({
+      data: { fullName: 'API Smoke Test', mobile, isVerified: true },
+    });
+
+    try {
+      await server
+        .post(`${apiPrefix}/auth/sign-in`)
+        .send({ mobile })
+        .expect(200);
+      expect(sendOtp).toHaveBeenCalledWith(mobile, expect.any(String));
+      const code = sendOtp.mock.lastCall?.[1];
+      const login = await server
+        .post(`${apiPrefix}/auth/verify-otp`)
+        .send({ mobile, code, purpose: 'SIGN_IN' })
+        .expect(200);
+      const { accessToken } = (
+        login.body as { tokens: { accessToken: string } }
+      ).tokens;
+      const authorization = `Bearer ${accessToken}`;
+
+      await server
+        .post(`${apiPrefix}/auth/verify-otp`)
+        .send({ mobile, code, purpose: 'SIGN_IN' })
+        .expect(400);
+
+      await server
+        .get(`${apiPrefix}/auth/me`)
+        .set('Authorization', authorization)
+        .expect(200);
+
+      const socket = io(`${await app.getUrl()}/notifications`, {
+        auth: { token: accessToken },
+        autoConnect: false,
+        reconnection: false,
+      });
+      const deadline = AbortSignal.timeout(3_000);
+      try {
+        const subscription = await new Promise<unknown>((resolve, reject) => {
+          deadline.addEventListener(
+            'abort',
+            () => reject(new Error('Socket.IO subscription timed out')),
+            { once: true },
+          );
+          socket.once('connect_error', reject);
+          socket.once('subscribed', resolve);
+          socket.once('connect', () => socket.emit('subscribe'));
+          socket.connect();
+        });
+        expect(subscription).toEqual({ userId: patient.id });
+      } finally {
+        socket.disconnect();
+      }
+
+      const result = await server
+        .get(`${apiPrefix}/doctors/search`)
+        .query({ searchTerm: 'Morgan', type: 'doctor' })
+        .set('Authorization', authorization)
+        .expect(200);
+      expect((result.body as { data: unknown }).data).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: 'doctor',
+            fullName: 'Dr. Morgan Demo',
+          }),
+        ]),
+      );
+      const [{ id }] = (result.body as { data: { id: string }[] }).data;
+      const profileUrl = `${apiPrefix}/doctors/${id}`;
+      await server.get(profileUrl).expect(401);
+      const profile = await server
+        .get(profileUrl)
+        .set('Authorization', authorization)
+        .expect(200);
+      expect(profile.body).toEqual(
+        expect.objectContaining({
+          fullName: 'Dr. Morgan Demo',
+          consultationFee: '50.00',
+          isFavorite: false,
+        }),
+      );
+      expect(profile.body).not.toHaveProperty('mobile');
+      expect(profile.body).not.toHaveProperty('user');
+      for (let retry = 0; retry < 2; retry += 1) {
+        await server
+          .put(`${profileUrl}/favorite`)
+          .set('Authorization', authorization)
+          .expect(200, { isFavorite: true });
+      }
+      const favorites = await server
+        .get(`${apiPrefix}/doctors/favorites`)
+        .set('Authorization', authorization)
+        .expect(200);
+      expect(favorites.body).toHaveLength(1);
+      await server
+        .delete(`${profileUrl}/favorite`)
+        .set('Authorization', authorization)
+        .expect(200, { isFavorite: false });
+      await server
+        .delete(`${profileUrl}/favorite`)
+        .set('Authorization', authorization)
+        .expect(200, { isFavorite: false });
+
+      const { refreshToken } = (
+        login.body as { tokens: { refreshToken: string } }
+      ).tokens;
+      const rotations = await Promise.all([
+        server.post(`${apiPrefix}/auth/refresh`).send({ refreshToken }),
+        server.post(`${apiPrefix}/auth/refresh`).send({ refreshToken }),
+      ]);
+      expect(rotations.map(({ status }) => status).sort()).toEqual([200, 401]);
+    } finally {
+      await prisma.$transaction([
+        prisma.otpCode.deleteMany({ where: { userId: patient.id } }),
+        prisma.otpAttempt.deleteMany({ where: { mobile } }),
+        prisma.user.delete({ where: { id: patient.id } }),
+      ]);
+    }
+  });
+});

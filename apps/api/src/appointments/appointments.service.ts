@@ -1,0 +1,848 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { Cron } from '@nestjs/schedule';
+import {
+  AppointmentStatus as State,
+  NotificationType,
+  Prisma,
+} from '@prisma/client';
+import { createHash } from 'node:crypto';
+import { PrismaService } from 'src/prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { AppointmentQueryDto } from './dto/appointment-query.dto';
+import { CreateAppointmentDto } from './dto/create-appointment.dto';
+import { UpdateAppointmentDto } from './dto/update-appointment.dto';
+
+const slotLength = 30 * 60_000;
+const activeStates: State[] = [
+  State.PENDING,
+  State.CONFIRMED,
+  State.RESCHEDULED,
+];
+const appointmentSelect = {
+  id: true,
+  patientId: true,
+  doctorProfileId: true,
+  appointmentDate: true,
+  slotId: true,
+  status: true,
+  notes: true,
+  cancelReason: true,
+  expiresAt: true,
+  quotedAmount: true,
+  quotedCurrency: true,
+  createdAt: true,
+  updatedAt: true,
+  patient: { select: { id: true, fullName: true, avatar: true } },
+  doctorProfile: {
+    select: {
+      id: true,
+      userId: true,
+      hospitalName: true,
+      clinicTimezone: true,
+      user: { select: { id: true, fullName: true, avatar: true } },
+      specialty: { select: { id: true, name: true } },
+    },
+  },
+  payment: {
+    select: {
+      id: true,
+      amount: true,
+      currency: true,
+      status: true,
+      paymentMethod: true,
+    },
+  },
+} satisfies Prisma.AppointmentSelect;
+type AppointmentView = Prisma.AppointmentGetPayload<{
+  select: typeof appointmentSelect;
+}>;
+type Tx = Prisma.TransactionClient;
+const slotSelect = {
+  id: true,
+  doctorProfileId: true,
+  startsAt: true,
+  endsAt: true,
+  isPublished: true,
+} satisfies Prisma.AppointmentSlotSelect;
+type Slot = Prisma.AppointmentSlotGetPayload<{ select: typeof slotSelect }>;
+
+@Injectable()
+export class AppointmentsService {
+  private readonly logger = new Logger(AppointmentsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly notificationsService: NotificationsService,
+    private readonly config: ConfigService,
+  ) {}
+
+  private setting(key: string, fallback: number, max: number) {
+    const value = Number(this.config.get(key, fallback));
+    if (!Number.isInteger(value) || value < 1 || value > max)
+      throw new Error(key + ' is outside the supported range.');
+    return value;
+  }
+
+  private conflict(code: string, message: string) {
+    return new ConflictException({ code, message });
+  }
+
+  private async now(tx: Tx) {
+    const [row] = await tx.$queryRaw<
+      { now: Date }[]
+    >`SELECT UTC_TIMESTAMP(3) AS now`;
+    return row.now;
+  }
+
+  private async write<T>(action: (tx: Tx) => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.prisma.$transaction(action, {
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+          timeout: 8_000,
+        });
+      } catch (error) {
+        const retryable =
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          (error.code === 'P2034' ||
+            (error.code === 'P2010' &&
+              ['1213', '1205'].includes(String(error.meta?.code))));
+        if (!retryable) throw error;
+        if (attempt === 2)
+          throw this.conflict(
+            'BOOKING_BUSY',
+            'The schedule is busy. Try again.',
+          );
+        await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+      }
+    }
+  }
+
+  private async lockPatient(tx: Tx, id: string) {
+    const rows = await tx.$queryRaw<
+      { id: string }[]
+    >`SELECT id FROM \`User\` WHERE id = ${id} FOR UPDATE`;
+    if (!rows.length) throw new NotFoundException('Patient not found.');
+  }
+
+  private async lockSlots(tx: Tx, ...ids: (string | null | undefined)[]) {
+    for (const id of [
+      ...new Set(ids.filter((value): value is string => Boolean(value))),
+    ].sort()) {
+      const rows = await tx.$queryRaw<
+        { id: string }[]
+      >`SELECT id FROM AppointmentSlot WHERE id = ${id} FOR UPDATE`;
+      if (!rows.length)
+        throw new NotFoundException('Appointment slot not found.');
+    }
+  }
+
+  private async profile(userId: string) {
+    const doctor = await this.prisma.doctorProfile.findUnique({
+      where: { userId },
+      select: { id: true, clinicTimezone: true, bookingLeadTimeMinutes: true },
+    });
+    if (!doctor) throw new NotFoundException('Doctor profile not found.');
+    return doctor;
+  }
+
+  private async expireReservation(tx: Tx, slotId: string, now: Date) {
+    const reservation = await tx.slotReservation.findUnique({
+      where: { slotId },
+      select: {
+        appointment: { select: { id: true, expiresAt: true, status: true } },
+      },
+    });
+    if (!reservation) return;
+    const { appointment } = reservation;
+    if (
+      appointment.status === State.PENDING &&
+      appointment.expiresAt &&
+      appointment.expiresAt <= now
+    ) {
+      await tx.appointment.update({
+        where: { id: appointment.id },
+        data: { status: State.EXPIRED },
+      });
+      await tx.slotReservation.deleteMany({
+        where: { slotId, appointmentId: appointment.id },
+      });
+    }
+  }
+
+  private legacyBlock(
+    slot: Slot,
+    except?: string,
+  ): Prisma.AppointmentWhereInput {
+    return {
+      id: except ? { not: except } : undefined,
+      doctorProfileId: slot.doctorProfileId,
+      slotId: null,
+      status: { in: activeStates },
+      appointmentDate: {
+        gt: new Date(slot.startsAt.getTime() - slotLength),
+        lt: slot.endsAt,
+      },
+    };
+  }
+
+  private async reservable(tx: Tx, slot: Slot, now: Date, except?: string) {
+    const doctor = await tx.doctorProfile.findFirst({
+      where: { id: slot.doctorProfileId, user: { isActive: true } },
+      select: { bookingLeadTimeMinutes: true, consultationFee: true },
+    });
+    if (
+      !doctor ||
+      !slot.isPublished ||
+      slot.startsAt <= now ||
+      slot.startsAt.getTime() <
+        now.getTime() + doctor.bookingLeadTimeMinutes * 60_000
+    ) {
+      throw this.conflict(
+        'SLOT_UNAVAILABLE',
+        'This time is no longer available.',
+      );
+    }
+    await this.expireReservation(tx, slot.id, now);
+    if (
+      (await tx.slotReservation.findUnique({ where: { slotId: slot.id } })) ||
+      (await tx.appointment.findFirst({
+        where: this.legacyBlock(slot, except),
+        select: { id: true },
+      }))
+    ) {
+      throw this.conflict(
+        'SLOT_UNAVAILABLE',
+        'This time is no longer available.',
+      );
+    }
+    return doctor;
+  }
+
+  private view(appointment: AppointmentView, now: Date) {
+    return appointment.status === State.PENDING &&
+      appointment.expiresAt &&
+      appointment.expiresAt <= now
+      ? { ...appointment, status: State.EXPIRED }
+      : appointment;
+  }
+
+  async createAppointment(
+    patientId: string,
+    dto: CreateAppointmentDto,
+    key?: string,
+  ) {
+    if (key !== undefined && !/^[a-zA-Z0-9_-]{1,64}$/.test(key))
+      throw new BadRequestException('Invalid Idempotency-Key.');
+    const idempotencyKey = key?.toLowerCase();
+    if (!dto.slotId && (!dto.doctorProfileId || !dto.appointmentDate)) {
+      throw new BadRequestException(
+        'Provide a slotId or doctorProfileId and appointmentDate.',
+      );
+    }
+    if (dto.slotId && (!key || dto.doctorProfileId || dto.appointmentDate)) {
+      throw new BadRequestException(
+        'Use slotId and Idempotency-Key together, without a separate date or doctor.',
+      );
+    }
+    const notes = dto.notes?.trim() || null;
+    const date = dto.appointmentDate
+      ? new Date(dto.appointmentDate)
+      : undefined;
+    const hash = createHash('sha256')
+      .update(
+        JSON.stringify([
+          dto.slotId?.toLowerCase() ?? null,
+          dto.doctorProfileId?.toLowerCase() ?? null,
+          date?.toISOString() ?? null,
+          notes,
+        ]),
+      )
+      .digest('hex');
+    return this.write(async (tx) => {
+      await this.lockPatient(tx, patientId);
+      if (idempotencyKey) {
+        const prior = await tx.appointment.findUnique({
+          where: { patientId_idempotencyKey: { patientId, idempotencyKey } },
+          select: { ...appointmentSelect, requestHash: true },
+        });
+        if (prior) {
+          const { requestHash, ...row } = prior;
+          if (requestHash !== hash)
+            throw this.conflict(
+              'IDEMPOTENCY_KEY_REUSED',
+              'This key belongs to a different request.',
+            );
+          const appointment = this.view(row, await this.now(tx));
+          return {
+            appointment,
+            paymentRequired: appointment.status === State.PENDING,
+            amount: appointment.quotedAmount,
+          };
+        }
+      }
+      const slot = await tx.appointmentSlot.findUnique({
+        where: dto.slotId
+          ? { id: dto.slotId }
+          : {
+              doctorProfileId_startsAt: {
+                doctorProfileId: dto.doctorProfileId!,
+                startsAt: date!,
+              },
+            },
+        select: slotSelect,
+      });
+      if (!slot) throw new NotFoundException('Appointment slot not found.');
+      await this.lockSlots(tx, slot.id);
+      const current = await tx.appointmentSlot.findUniqueOrThrow({
+        where: { id: slot.id },
+        select: slotSelect,
+      });
+      const now = await this.now(tx);
+      const doctor = await this.reservable(tx, current, now);
+      const count = await tx.appointment.count({
+        where: {
+          patientId,
+          status: State.PENDING,
+          appointmentDate: { gt: now },
+          OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+        },
+      });
+      if (count >= this.setting('BOOKING_PENDING_CAP', 2, 20)) {
+        throw this.conflict(
+          'PENDING_BOOKING_LIMIT',
+          'Cancel a pending appointment or wait for it to expire.',
+        );
+      }
+      const expiresAt = new Date(
+        Math.min(
+          now.getTime() +
+            this.setting('BOOKING_HOLD_MINUTES', 15, 120) * 60_000,
+          current.startsAt.getTime(),
+        ),
+      );
+      const appointment = await tx.appointment.create({
+        data: {
+          patientId,
+          doctorProfileId: current.doctorProfileId,
+          appointmentDate: current.startsAt,
+          slotId: current.id,
+          expiresAt,
+          notes,
+          quotedAmount: doctor.consultationFee,
+          quotedCurrency: 'USD',
+          idempotencyKey,
+          requestHash: idempotencyKey ? hash : undefined,
+        },
+        select: appointmentSelect,
+      });
+      await tx.slotReservation.create({
+        data: { slotId: current.id, appointmentId: appointment.id },
+      });
+      return {
+        appointment,
+        paymentRequired: true,
+        amount: appointment.quotedAmount,
+      };
+    });
+  }
+
+  async availability(doctorProfileId: string) {
+    const doctor = await this.prisma.doctorProfile.findFirst({
+      where: { id: doctorProfileId, user: { isActive: true } },
+      select: { clinicTimezone: true, bookingLeadTimeMinutes: true },
+    });
+    if (!doctor) throw new NotFoundException('Doctor profile not found.');
+    const now = await this.now(this.prisma);
+    const cutoff = new Date(
+      now.getTime() + doctor.bookingLeadTimeMinutes * 60_000,
+    );
+    const horizon = new Date(now.getTime() + 31 * 86_400_000);
+    const [slots, legacy] = await Promise.all([
+      this.prisma.appointmentSlot.findMany({
+        where: {
+          doctorProfileId,
+          isPublished: true,
+          startsAt: { gt: now, gte: cutoff, lte: horizon },
+          OR: [
+            { reservation: null },
+            {
+              reservation: {
+                appointment: { status: State.PENDING, expiresAt: { lte: now } },
+              },
+            },
+          ],
+        },
+        orderBy: { startsAt: 'asc' },
+        select: slotSelect,
+      }),
+      this.prisma.appointment.findMany({
+        where: {
+          doctorProfileId,
+          slotId: null,
+          status: { in: activeStates },
+          appointmentDate: {
+            gt: new Date(cutoff.getTime() - slotLength),
+            lte: new Date(horizon.getTime() + slotLength),
+          },
+        },
+        select: { appointmentDate: true },
+      }),
+    ]);
+    return {
+      ...doctor,
+      slots: slots.filter(
+        (slot) =>
+          !legacy.some(
+            ({ appointmentDate }) =>
+              appointmentDate < slot.endsAt &&
+              appointmentDate.getTime() + slotLength > slot.startsAt.getTime(),
+          ),
+      ),
+    };
+  }
+
+  async doctorSchedule(userId: string) {
+    const profile = await this.profile(userId);
+    const slots = await this.prisma.appointmentSlot.findMany({
+      where: {
+        doctorProfileId: profile.id,
+        startsAt: { gt: await this.now(this.prisma) },
+      },
+      select: slotSelect,
+      orderBy: { startsAt: 'asc' },
+    });
+    return { ...profile, slots };
+  }
+
+  async updateScheduleSettings(
+    userId: string,
+    clinicTimezone: string,
+    bookingLeadTimeMinutes: number,
+  ) {
+    try {
+      new Intl.DateTimeFormat('en', { timeZone: clinicTimezone });
+    } catch {
+      throw new BadRequestException(
+        'Use an IANA time zone, such as Africa/Cairo.',
+      );
+    }
+    if (!/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+)*$/.test(clinicTimezone))
+      throw new BadRequestException('Use an IANA time zone.');
+    return this.prisma.doctorProfile.update({
+      where: { id: (await this.profile(userId)).id },
+      data: { clinicTimezone, bookingLeadTimeMinutes },
+      select: { clinicTimezone: true, bookingLeadTimeMinutes: true },
+    });
+  }
+
+  async publishSlots(userId: string, starts: string[]) {
+    const profile = await this.profile(userId);
+    const dates = [
+      ...new Set(starts.map((value) => new Date(value).getTime())),
+    ].sort((a, b) => a - b);
+    return this.write(async (tx) => {
+      const now = await this.now(tx);
+      for (const ms of dates) {
+        if (
+          !Number.isFinite(ms) ||
+          ms <= now.getTime() ||
+          ms > now.getTime() + 90 * 86_400_000 ||
+          ms % slotLength !== 0
+        ) {
+          throw new BadRequestException(
+            'Slots must start on a UTC half-hour within the next 90 days.',
+          );
+        }
+        const startsAt = new Date(ms);
+        await tx.appointmentSlot.upsert({
+          where: {
+            doctorProfileId_startsAt: { doctorProfileId: profile.id, startsAt },
+          },
+          create: {
+            doctorProfileId: profile.id,
+            startsAt,
+            endsAt: new Date(ms + slotLength),
+          },
+          update: { isPublished: true },
+        });
+      }
+      return { published: dates.length };
+    });
+  }
+
+  async withdrawSlot(userId: string, slotId: string) {
+    const profile = await this.profile(userId);
+    return this.write(async (tx) => {
+      const slot = await tx.appointmentSlot.findFirst({
+        where: { id: slotId, doctorProfileId: profile.id },
+        select: slotSelect,
+      });
+      if (!slot) throw new NotFoundException('Appointment slot not found.');
+      await this.lockSlots(tx, slot.id);
+      await this.expireReservation(tx, slot.id, await this.now(tx));
+      if (
+        (await tx.slotReservation.findUnique({ where: { slotId: slot.id } })) ||
+        (await tx.appointment.findFirst({
+          where: this.legacyBlock(slot),
+          select: { id: true },
+        }))
+      ) {
+        throw this.conflict(
+          'SLOT_RESERVED',
+          'This slot still has an active booking.',
+        );
+      }
+      return tx.appointmentSlot.update({
+        where: { id: slot.id },
+        data: { isPublished: false },
+        select: slotSelect,
+      });
+    });
+  }
+
+  @Cron('0 * * * * *', { waitForCompletion: true })
+  async expirePendingAppointments() {
+    const due = await this.prisma.slotReservation.findMany({
+      where: {
+        appointment: {
+          status: State.PENDING,
+          expiresAt: { lte: await this.now(this.prisma) },
+        },
+      },
+      orderBy: [{ appointment: { expiresAt: 'asc' } }, { slotId: 'asc' }],
+      take: 100,
+      select: { slotId: true },
+    });
+    for (const { slotId } of due) {
+      await this.write(async (tx) => {
+        await this.lockSlots(tx, slotId);
+        await this.expireReservation(tx, slotId, await this.now(tx));
+      });
+    }
+  }
+
+  private async list(
+    where: Prisma.AppointmentWhereInput,
+    query: AppointmentQueryDto,
+  ) {
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 10;
+    const now = await this.now(this.prisma);
+    const status =
+      query.status === State.EXPIRED
+        ? {
+            OR: [
+              { status: State.EXPIRED },
+              { status: State.PENDING, expiresAt: { lte: now } },
+            ],
+          }
+        : query.status === State.PENDING
+          ? {
+              status: State.PENDING,
+              OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+            }
+          : { status: query.status };
+    const filter: Prisma.AppointmentWhereInput = { AND: [where, status] };
+    const [rows, total] = await Promise.all([
+      this.prisma.appointment.findMany({
+        where: filter,
+        select: appointmentSelect,
+        orderBy: [{ appointmentDate: 'desc' }, { id: 'asc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      this.prisma.appointment.count({ where: filter }),
+    ]);
+    return {
+      data: rows.map((row) => this.view(row, now)),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+    };
+  }
+
+  getPatientAppointments(patientId: string, query: AppointmentQueryDto) {
+    return this.list({ patientId }, query);
+  }
+
+  async getDoctorAppointments(userId: string, query: AppointmentQueryDto) {
+    return this.list({ doctorProfile: { userId } }, query);
+  }
+
+  async getDoctorTodayAppointments(userId: string) {
+    const doctor = await this.profile(userId);
+    const now = await this.now(this.prisma);
+    const day = new Intl.DateTimeFormat('en-CA', {
+      timeZone: doctor.clinicTimezone,
+      dateStyle: 'short',
+    });
+    const today = day.format(now);
+    const rows = await this.prisma.appointment.findMany({
+      where: {
+        doctorProfileId: doctor.id,
+        appointmentDate: {
+          gte: new Date(now.getTime() - 26 * 3_600_000),
+          lt: new Date(now.getTime() + 26 * 3_600_000),
+        },
+        OR: [
+          { status: { in: [State.CONFIRMED, State.RESCHEDULED] } },
+          {
+            status: State.PENDING,
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          },
+        ],
+      },
+      select: appointmentSelect,
+      orderBy: { appointmentDate: 'asc' },
+    });
+    return rows.filter((row) => day.format(row.appointmentDate) === today);
+  }
+
+  private async notify(
+    appointment: AppointmentView,
+    userId: string,
+    type: NotificationType,
+    message: string,
+  ) {
+    try {
+      await this.notificationsService.createNotification({
+        userId,
+        type,
+        title: message,
+        message,
+        data: { appointmentId: appointment.id },
+      });
+    } catch {
+      this.logger.warn(
+        'Could not deliver appointment notification for ' + appointment.id,
+      );
+    }
+  }
+
+  async updateAppointment(
+    userId: string,
+    id: string,
+    dto: UpdateAppointmentDto,
+  ) {
+    if (dto.slotId && dto.appointmentDate)
+      throw new BadRequestException('Choose one destination slot.');
+    const updated = await this.write(async (tx) => {
+      const initial = await tx.appointment.findUnique({
+        where: { id },
+        select: appointmentSelect,
+      });
+      if (!initial) throw new NotFoundException('Appointment not found.');
+      const doctor = initial.doctorProfile.userId === userId;
+      if (!doctor && initial.patientId !== userId)
+        throw new ForbiddenException('You cannot change this appointment.');
+      if (
+        dto.status &&
+        dto.status !== State.CANCELLED &&
+        !(doctor && dto.status === State.COMPLETED)
+      ) {
+        throw new BadRequestException(
+          'This appointment status cannot be set directly.',
+        );
+      }
+      if (dto.status && (dto.slotId || dto.appointmentDate))
+        throw new BadRequestException(
+          'Change the status or reschedule in separate requests.',
+        );
+      await this.lockPatient(tx, initial.patientId);
+      const target =
+        dto.slotId || dto.appointmentDate
+          ? await tx.appointmentSlot.findFirst({
+              where: {
+                doctorProfileId: initial.doctorProfileId,
+                id: dto.slotId,
+                startsAt: dto.appointmentDate
+                  ? new Date(dto.appointmentDate)
+                  : undefined,
+              },
+              select: slotSelect,
+            })
+          : null;
+      if ((dto.slotId || dto.appointmentDate) && !target)
+        throw new NotFoundException('Destination slot not found.');
+      await this.lockSlots(tx, initial.slotId, target?.id);
+      const current = await tx.appointment.findUniqueOrThrow({
+        where: { id },
+        select: appointmentSelect,
+      });
+      if (current.slotId !== initial.slotId)
+        throw this.conflict(
+          'BOOKING_CHANGED',
+          'This appointment changed. Refresh and try again.',
+        );
+      const now = await this.now(tx);
+      if (dto.status === State.CANCELLED && current.status === State.CANCELLED)
+        return { appointment: current, changed: false };
+      if (
+        !activeStates.includes(current.status) ||
+        this.view(current, now).status === State.EXPIRED
+      ) {
+        throw this.conflict(
+          'BOOKING_CLOSED',
+          'This appointment is no longer active.',
+        );
+      }
+      if (target && target.id === current.slotId)
+        return { appointment: current, changed: false };
+      if (target && !current.slotId && current.status === State.PENDING) {
+        throw this.conflict(
+          'LEGACY_BOOKING_PENDING',
+          'Cancel the existing reservation or complete its payment before rescheduling.',
+        );
+      }
+      if (
+        (target || dto.status === State.CANCELLED) &&
+        current.appointmentDate <= now
+      )
+        throw this.conflict(
+          'BOOKING_STARTED',
+          'This appointment already started.',
+        );
+      if (
+        dto.status === State.COMPLETED &&
+        ((current.status !== State.CONFIRMED &&
+          current.status !== State.RESCHEDULED) ||
+          current.appointmentDate.getTime() + slotLength > now.getTime())
+      ) {
+        throw this.conflict(
+          'BOOKING_NOT_COMPLETABLE',
+          'Only a confirmed appointment that has ended can be completed.',
+        );
+      }
+      if (target) {
+        const fresh = await tx.appointmentSlot.findUniqueOrThrow({
+          where: { id: target.id },
+          select: slotSelect,
+        });
+        await this.reservable(tx, fresh, now, current.id);
+        await tx.slotReservation.deleteMany({ where: { appointmentId: id } });
+        await tx.slotReservation.create({
+          data: { slotId: target.id, appointmentId: id },
+        });
+      } else if (dto.status) {
+        await tx.slotReservation.deleteMany({ where: { appointmentId: id } });
+      }
+      const appointment = await tx.appointment.update({
+        where: { id },
+        data: {
+          notes: dto.notes,
+          cancelReason:
+            dto.status === State.CANCELLED
+              ? dto.cancelReason?.trim()
+              : undefined,
+          status: dto.status ?? undefined,
+          ...(target
+            ? {
+                slotId: target.id,
+                appointmentDate: target.startsAt,
+                expiresAt:
+                  current.status === State.PENDING
+                    ? new Date(
+                        Math.min(
+                          current.expiresAt?.getTime() ??
+                            now.getTime() +
+                              this.setting('BOOKING_HOLD_MINUTES', 15, 120) *
+                                60_000,
+                          target.startsAt.getTime(),
+                        ),
+                      )
+                    : null,
+              }
+            : {}),
+        },
+        select: appointmentSelect,
+      });
+      return {
+        appointment,
+        changed: Boolean(dto.status === State.CANCELLED || target),
+      };
+    });
+    if (updated.changed) {
+      const { appointment } = updated;
+      const recipient =
+        userId === appointment.patientId
+          ? appointment.doctorProfile.userId
+          : appointment.patientId;
+      const cancelled = dto.status === State.CANCELLED;
+      await this.notify(
+        appointment,
+        recipient,
+        cancelled
+          ? NotificationType.APPOINTMENT_CANCELLED
+          : NotificationType.APPOINTMENT_RESCHEDULED,
+        cancelled ? 'Appointment cancelled' : 'Appointment rescheduled',
+      );
+    }
+    return updated.appointment;
+  }
+
+  async confirmAppointment(id: string, transactionId: string) {
+    const updated = await this.write(async (tx) => {
+      const initial = await tx.appointment.findUnique({
+        where: { id },
+        select: { patientId: true },
+      });
+      if (!initial) throw new NotFoundException('Appointment not found.');
+      await this.lockPatient(tx, initial.patientId);
+      const current = await tx.appointment.findUniqueOrThrow({
+        where: { id },
+        select: appointmentSelect,
+      });
+      if (current.slotId)
+        throw this.conflict(
+          'CHECKOUT_NOT_AVAILABLE',
+          'Checkout is not available for this booking.',
+        );
+      if (current.status === State.CONFIRMED)
+        return { appointment: current, changed: false };
+      const payment = await tx.payment.findUnique({
+        where: { appointmentId: id },
+        select: { status: true, transactionId: true },
+      });
+      if (
+        current.status !== State.PENDING ||
+        payment?.status !== 'COMPLETED' ||
+        payment.transactionId !== transactionId
+      ) {
+        throw this.conflict(
+          'BOOKING_NOT_CONFIRMABLE',
+          'This booking cannot be confirmed.',
+        );
+      }
+      return {
+        appointment: await tx.appointment.update({
+          where: { id },
+          data: { status: State.CONFIRMED },
+          select: appointmentSelect,
+        }),
+        changed: true,
+      };
+    });
+    if (updated.changed) {
+      await this.notify(
+        updated.appointment,
+        updated.appointment.doctorProfile.userId,
+        NotificationType.APPOINTMENT_CONFIRMED,
+        'Appointment confirmed',
+      );
+      await this.notify(
+        updated.appointment,
+        updated.appointment.patientId,
+        NotificationType.APPOINTMENT_CONFIRMED,
+        'Appointment confirmed',
+      );
+    }
+    return updated.appointment;
+  }
+}
