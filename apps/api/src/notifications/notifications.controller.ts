@@ -1,60 +1,64 @@
 import {
-    Controller,
-    Get,
-    Patch,
-    Delete,
-    Param,
-    Query,
-    Req,
-    UseGuards,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Query,
+  UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { NotificationsService } from './notifications.service';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
+import { NotificationsPaginationQueryDto } from './dto/notifications-pagination.dto';
+import { NotificationsService } from './notifications.service';
+
+type Actor = { id: string };
 
 @ApiTags('Notifications')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
 @Controller('notifications')
 export class NotificationsController {
-    constructor(private readonly notificationsService: NotificationsService) { }
+  constructor(private readonly notificationsService: NotificationsService) {}
 
-    @Get()
-    @ApiOperation({ summary: 'Get my notifications' })
-    getMyNotifications(
-        @Req() req: any,
-        @Query('page') page?: number,
-        @Query('limit') limit?: number,
-    ) {
-        const userId = req.user.id || req.user.sub;
-        return this.notificationsService.getUserNotifications(userId, page, limit);
-    }
+  @Get()
+  @ApiOperation({ summary: 'Get my notifications' })
+  getMyNotifications(
+    @CurrentUser() user: Actor,
+    @Query() { page, limit }: NotificationsPaginationQueryDto,
+  ) {
+    return this.notificationsService.getUserNotifications(user.id, page, limit);
+  }
 
-    @Get('unread-count')
-    @ApiOperation({ summary: 'Get unread notifications count' })
-    getUnreadCount(@Req() req: any) {
-        const userId = req.user.id || req.user.sub;
-        return this.notificationsService.getUnreadCount(userId);
-    }
+  @Get('unread-count')
+  @ApiOperation({ summary: 'Get unread notifications count' })
+  getUnreadCount(@CurrentUser() user: Actor) {
+    return this.notificationsService.getUnreadCount(user.id);
+  }
 
-    @Patch(':id/read')
-    @ApiOperation({ summary: 'Mark notification as read' })
-    markAsRead(@Req() req: any, @Param('id') id: string) {
-        const userId = req.user.id || req.user.sub;
-        return this.notificationsService.markAsRead(userId, id);
-    }
+  @Patch(':id/read')
+  @ApiOperation({ summary: 'Mark my notification as read' })
+  markAsRead(
+    @CurrentUser() user: Actor,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.notificationsService.markAsRead(user.id, id);
+  }
 
-    @Patch('mark-all-read')
-    @ApiOperation({ summary: 'Mark all notifications as read' })
-    markAllAsRead(@Req() req: any) {
-        const userId = req.user.id || req.user.sub;
-        return this.notificationsService.markAllAsRead(userId);
-    }
+  @Patch('mark-all-read')
+  @ApiOperation({ summary: 'Mark all my notifications as read' })
+  markAllAsRead(@CurrentUser() user: Actor) {
+    return this.notificationsService.markAllAsRead(user.id);
+  }
 
-    @Delete(':id')
-    @ApiOperation({ summary: 'Delete notification' })
-    deleteNotification(@Req() req: any, @Param('id') id: string) {
-        const userId = req.user.id || req.user.sub;
-        return this.notificationsService.deleteNotification(userId, id);
-    }
+  @Delete(':id')
+  @ApiOperation({ summary: 'Delete my notification' })
+  deleteNotification(
+    @CurrentUser() user: Actor,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.notificationsService.deleteNotification(user.id, id);
+  }
 }

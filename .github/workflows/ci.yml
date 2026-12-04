@@ -11,7 +11,7 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
@@ -20,8 +20,21 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run dev:setup
-      - run: npm run check
-      - run: npm run web:build
-      - name: Report legacy ESLint findings
+      - name: Lint API (blocking)
         run: npm run lint:check
-        continue-on-error: true
+      - name: Build & test API + web typecheck & lint
+        run: npm run check
+      - name: Build Next.js production bundle
+        run: npm run web:build
+      - name: Run web BFF HTTP security tests
+        run: npm test --workspace=cure-web
+      - name: Install Playwright Chromium
+        run: npm exec --workspace=cure-web -- playwright install --with-deps chromium
+      - name: Run web Playwright E2E suite (desktop & mobile)
+        run: npm run test:e2e --workspace=cure-web
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: apps/web/playwright-report/
+          retention-days: 7

@@ -2,9 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
-  HttpException,
   Injectable,
-  InternalServerErrorException,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
@@ -12,14 +10,68 @@ import { Prisma, UserRole } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { CareSearchIndexer } from 'src/search/indexes/care-search.indexer';
 import { CareSearchService } from 'src/search/indexes/care-search.service';
-import {
-  CareSearchDoctorDocument,
-  CareSearchSpecialtyDocument,
-} from 'src/search/indexes/care-search.types';
 import { MeiliService } from 'src/search/meili/meili.service';
 import { CreateDoctorProfileDto } from './dto/create-doctor-profile.dto';
 import { DoctorDetailDto } from './dto/doctor-detail.dto';
-import { DoctorSearchType, SearchDoctorsDto } from './dto/search-doctors.dto';
+import {
+  DoctorSearchType,
+  SearchDoctorsDto,
+  SortDoctorsBy,
+} from './dto/search-doctors.dto';
+
+function searchRelations(userId: string) {
+  return {
+    user: { select: { id: true, fullName: true, avatar: true } },
+    specialty: { select: { id: true, name: true, iconUrl: true } },
+    favoritedBy: { where: { userId }, select: { id: true } },
+  } satisfies Prisma.DoctorProfileInclude;
+}
+
+type SearchDoctor = Prisma.DoctorProfileGetPayload<{
+  include: ReturnType<typeof searchRelations>;
+}>;
+
+function doctorResult(doctor: SearchDoctor) {
+  return {
+    type: 'doctor' as const,
+    id: doctor.id,
+    userId: doctor.user.id,
+    fullName: doctor.user.fullName,
+    avatar: doctor.user.avatar,
+    specialty: doctor.specialty.name,
+    specialtyId: doctor.specialty.id,
+    hospitalName: doctor.hospitalName,
+    workingHours: doctor.workingHours,
+    experience: doctor.experience,
+    consultationFee: doctor.consultationFee.toFixed(2),
+    rating: doctor.rating,
+    isFavorite: doctor.favoritedBy.length > 0,
+  };
+}
+
+function specialtyResult(specialty: {
+  id: string;
+  name: string;
+  iconUrl: string | null;
+}) {
+  return { type: 'specialty' as const, ...specialty };
+}
+
+type SearchResult =
+  | ReturnType<typeof doctorResult>
+  | ReturnType<typeof specialtyResult>;
+
+function searchPage(
+  data: SearchResult[],
+  total: number,
+  page: number,
+  limit: number,
+) {
+  return {
+    data,
+    meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+  };
+}
 
 function isUniqueViolation(error: unknown): boolean {
   return (
@@ -83,7 +135,11 @@ export class DoctorsService {
           about: dto.about,
         },
       });
-      await this.careSearchIndexer.upsertDoctorProfile(profile.id);
+      await this.careSearchIndexer.upsertDoctorProfile(profile.id).catch(() => {
+        this.logger.warn(
+          'Doctor profile search update could not be delivered.',
+        );
+      });
       return profile;
     } catch (error: unknown) {
       if (isUniqueViolation(error)) {
@@ -94,103 +150,143 @@ export class DoctorsService {
   }
 
   async searchDoctors(currentUserId: string, query: SearchDoctorsDto) {
-    try {
-      const page = query.page ?? 1;
-      const limit = query.limit ?? 10;
-      const term = (query.searchTerm ?? '').trim();
+    const page = query.page ?? 1;
+    const limit = query.limit ?? 10;
+    const term = (query.searchTerm ?? '').trim();
+    const activeDoctor = {
+      user: { isActive: true },
+      specialtyId: query.specialtyId,
+    };
+    const includeSpecialties = query.type !== DoctorSearchType.DOCTOR;
+    const include = searchRelations(currentUserId);
+    const start = (page - 1) * limit;
 
-      const { items, total } = await this.careSearch.search({
-        term,
-        page,
-        limit,
-        specialtyId: query.specialtyId,
-        sortBy: query.sortBy,
-        types:
-          query.type === DoctorSearchType.DOCTOR
-            ? ['doctor']
-            : ['doctor', 'specialty'],
-      });
-
-      const doctorIds = items
-        .filter((i): i is CareSearchDoctorDocument => i.type === 'doctor')
-        .map((i) => i.doctorProfileId);
-
-      const specialtyIds = items
-        .filter((i): i is CareSearchSpecialtyDocument => i.type === 'specialty')
-        .map((i) => i.specialtyId);
-
-      const doctors = doctorIds.length
-        ? await this.prisma.doctorProfile.findMany({
-            where: { id: { in: doctorIds }, user: { isActive: true } },
-            include: {
-              user: { select: { id: true, fullName: true, avatar: true } },
-              specialty: { select: { id: true, name: true, iconUrl: true } },
-              favoritedBy: {
-                where: { userId: currentUserId },
-                select: { id: true },
-              },
-            },
-          })
-        : [];
-
-      const specialties = specialtyIds.length
-        ? await this.prisma.specialty.findMany({
-            where: { id: { in: specialtyIds } },
-          })
-        : [];
-
-      const doctorsMap = new Map(doctors.map((d) => [d.id, d]));
-      const specialtiesMap = new Map(specialties.map((s) => [s.id, s]));
-
-      const orderedData = items
-        .map((item) => {
-          if (item.type === 'doctor') {
-            const doc = doctorsMap.get(item.doctorProfileId);
-            if (!doc) return null;
-            return {
-              type: 'doctor',
-              id: doc.id,
-              userId: doc.user?.id,
-              fullName: doc.user?.fullName,
-              avatar: doc.user?.avatar,
-              specialty: doc.specialty?.name,
-              specialtyId: doc.specialty?.id,
-              hospitalName: doc.hospitalName,
-              workingHours: doc.workingHours,
-              experience: doc.experience,
-              consultationFee: doc.consultationFee?.toFixed(2),
-              rating: doc.rating,
-              isFavorite: doc.favoritedBy.length > 0,
-            };
-          } else if (item.type === 'specialty') {
-            const spec = specialtiesMap.get(item.specialtyId);
-            if (!spec) return null;
-            return {
-              type: 'specialty',
-              id: spec.id,
-              name: spec.name,
-              iconUrl: spec.iconUrl,
-            };
-          }
-          return null;
-        })
-        .filter(Boolean);
-
-      return {
-        data: orderedData,
-        meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
-      };
-    } catch (error: unknown) {
-      if (error instanceof HttpException) {
-        throw error;
+    // Hydrate all matches within a bounded window before paginating so stale
+    // entries cannot affect the count or leave holes in the returned page.
+    if (term) {
+      let search: Awaited<ReturnType<CareSearchService['search']>> | undefined;
+      try {
+        search = await this.careSearch.search({
+          term,
+          page: 1,
+          limit: 501,
+          specialtyId: query.specialtyId,
+          sortBy: query.sortBy,
+          types: includeSpecialties ? ['doctor', 'specialty'] : ['doctor'],
+        });
+      } catch {
+        this.logger.warn('Directory search is using MySQL.');
       }
-      const message =
-        error instanceof Error ? error.stack || error.message : String(error);
-      this.logger.error(`Error in searchDoctors: ${message}`);
-      throw new InternalServerErrorException(
-        'An error occurred while searching',
-      );
+      if (search && search.total <= 500 && search.items.length <= 500) {
+        const doctorIds = search.items.flatMap((item) =>
+          item.type === 'doctor' ? [item.doctorProfileId] : [],
+        );
+        const specialtyIds = search.items.flatMap((item) =>
+          item.type === 'specialty' ? [item.specialtyId] : [],
+        );
+        const [doctors, specialties] = await Promise.all([
+          doctorIds.length
+            ? this.prisma.doctorProfile.findMany({
+                where: { ...activeDoctor, id: { in: doctorIds } },
+                include,
+              })
+            : [],
+          specialtyIds.length
+            ? this.prisma.specialty.findMany({
+                where: { id: { in: specialtyIds } },
+                select: { id: true, name: true, iconUrl: true },
+              })
+            : [],
+        ]);
+        const indexed = new Map<string, SearchResult>([
+          ...doctors.map(
+            (doctor) => [`doctor_${doctor.id}`, doctorResult(doctor)] as const,
+          ),
+          ...specialties.map(
+            (specialty) =>
+              [
+                `specialty_${specialty.id}`,
+                specialtyResult(specialty),
+              ] as const,
+          ),
+        ]);
+        const results = search.items.flatMap((item) => {
+          const id =
+            item.type === 'doctor' ? item.doctorProfileId : item.specialtyId;
+          const result = indexed.get(`${item.type}_${id}`);
+          return result ? [result] : [];
+        });
+        if (results.length)
+          return searchPage(
+            results.slice(start, start + limit),
+            results.length,
+            page,
+            limit,
+          );
+      }
     }
+
+    const matches = term ? { contains: term } : undefined;
+    const doctorWhere: Prisma.DoctorProfileWhereInput = {
+      ...activeDoctor,
+      ...(matches
+        ? {
+            OR: [
+              { user: { fullName: matches } },
+              { hospitalName: matches },
+              { specialty: { name: matches } },
+            ],
+          }
+        : {}),
+    };
+    const specialtyWhere: Prisma.SpecialtyWhereInput = {
+      id: query.specialtyId,
+      name: matches,
+    };
+    const [doctorCount, specialtyCount] = await Promise.all([
+      this.prisma.doctorProfile.count({ where: doctorWhere }),
+      includeSpecialties
+        ? this.prisma.specialty.count({ where: specialtyWhere })
+        : 0,
+    ]);
+    const doctorsOnPage = Math.min(limit, Math.max(0, doctorCount - start));
+    const specialtiesOnPage = includeSpecialties ? limit - doctorsOnPage : 0;
+    const orderBy: Prisma.DoctorProfileOrderByWithRelationInput[] = [
+      ...(query.sortBy === SortDoctorsBy.RATING
+        ? [{ rating: 'desc' as const }]
+        : []),
+      ...(query.sortBy === SortDoctorsBy.EXPERIENCE
+        ? [{ experience: 'desc' as const }]
+        : []),
+      { createdAt: 'desc' },
+      { id: 'asc' },
+    ];
+    const [doctors, specialties] = await Promise.all([
+      doctorsOnPage
+        ? this.prisma.doctorProfile.findMany({
+            where: doctorWhere,
+            include,
+            orderBy,
+            skip: start,
+            take: doctorsOnPage,
+          })
+        : [],
+      specialtiesOnPage && specialtyCount
+        ? this.prisma.specialty.findMany({
+            where: specialtyWhere,
+            select: { id: true, name: true, iconUrl: true },
+            orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+            skip: Math.max(0, start - doctorCount),
+            take: specialtiesOnPage,
+          })
+        : [],
+    ]);
+    return searchPage(
+      [...doctors.map(doctorResult), ...specialties.map(specialtyResult)],
+      doctorCount + specialtyCount,
+      page,
+      limit,
+    );
   }
 
   async getDoctor(

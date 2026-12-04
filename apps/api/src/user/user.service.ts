@@ -2,13 +2,38 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   InternalServerErrorException,
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, User, UserRole } from '@prisma/client';
 import { PrismaService } from 'src/prisma/prisma.service';
+import { NotificationsGateway } from '../notifications/notifications.gateway';
+import {
+  lockDoctorProfile,
+  updateDoctorRating,
+} from '../reviews/review-rating';
+import { CareSearchIndexer } from '../search/indexes/care-search.indexer';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+
+export const publicUserSelect = {
+  id: true,
+  fullName: true,
+  mobile: true,
+  email: true,
+  avatar: true,
+  isVerified: true,
+  isActive: true,
+  lastLoginAt: true,
+  role: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.UserSelect;
+
+export type PublicUser = Prisma.UserGetPayload<{
+  select: typeof publicUserSelect;
+}>;
 
 function isUniqueViolation(error: unknown): boolean {
   return (
@@ -23,15 +48,22 @@ function isUniqueViolation(error: unknown): boolean {
 
 @Injectable()
 export class UsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  private readonly logger = new Logger(UsersService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly searchIndexer: CareSearchIndexer,
+    private readonly notificationsGateway: NotificationsGateway,
+  ) {}
 
   async findByMobile(
     mobile: string,
     currentUserId?: string,
     currentUserRole?: string,
-  ): Promise<User | null> {
+  ): Promise<PublicUser | null> {
     const user = await this.prisma.user.findUnique({
       where: { mobile },
+      select: publicUserSelect,
     });
     if (!currentUserId && !currentUserRole) {
       return user;
@@ -49,9 +81,10 @@ export class UsersService {
     id: string,
     currentUserId?: string,
     currentUserRole?: string,
-  ): Promise<User | null> {
+  ): Promise<PublicUser | null> {
     const user = await this.prisma.user.findUnique({
       where: { id },
+      select: publicUserSelect,
     });
 
     if (!currentUserId && !currentUserRole) {
@@ -81,15 +114,16 @@ export class UsersService {
     });
   }
 
-  async create(data: CreateUserDto): Promise<User> {
+  async create(data: CreateUserDto): Promise<PublicUser> {
     try {
       return await this.prisma.user.create({
         data: {
-          fullName: data.fullName,
-          mobile: data.mobile,
-          email: data.email,
+          fullName: data.fullName.trim(),
+          mobile: data.mobile.trim(),
+          email: data.email?.trim().toLowerCase(),
           role: data.role || UserRole.PATIENT,
         },
+        select: publicUserSelect,
       });
     } catch (error: unknown) {
       if (isUniqueViolation(error)) {
@@ -107,7 +141,7 @@ export class UsersService {
     page: number = 1,
     limit: number = 10,
   ): Promise<{
-    data: User[];
+    data: PublicUser[];
     total: number;
     page: number;
     limit: number;
@@ -122,6 +156,7 @@ export class UsersService {
         skip,
         take: safeLimit,
         orderBy: { createdAt: 'desc' },
+        select: publicUserSelect,
       }),
       this.prisma.user.count(),
     ]);
@@ -140,7 +175,7 @@ export class UsersService {
     data: UpdateUserDto,
     currentUserId?: string,
     currentUserRole?: string,
-  ): Promise<User> {
+  ): Promise<PublicUser> {
     const user = await this.findById(id, currentUserId, currentUserRole);
     if (!user) {
       throw new NotFoundException('User not found in the system');
@@ -159,9 +194,15 @@ export class UsersService {
     }
 
     const updateData: Prisma.UserUpdateInput = {
-      ...(data.fullName !== undefined ? { fullName: data.fullName } : {}),
-      ...(data.email !== undefined ? { email: data.email } : {}),
-      ...(isAdmin && data.mobile !== undefined ? { mobile: data.mobile } : {}),
+      ...(data.fullName !== undefined
+        ? { fullName: data.fullName.trim() }
+        : {}),
+      ...(data.email !== undefined
+        ? { email: data.email.trim().toLowerCase() }
+        : {}),
+      ...(isAdmin && data.mobile !== undefined
+        ? { mobile: data.mobile.trim() }
+        : {}),
       ...(isAdmin && data.role !== undefined ? { role: data.role } : {}),
       ...(isAdmin && data.isActive !== undefined
         ? { isActive: data.isActive }
@@ -169,10 +210,15 @@ export class UsersService {
     };
 
     try {
-      return await this.prisma.user.update({
+      const updatedUser = await this.prisma.user.update({
         where: { id },
         data: updateData,
+        select: publicUserSelect,
       });
+      if (isAdmin && data.isActive === false) {
+        this.notificationsGateway.disconnectUser(id);
+      }
+      return updatedUser;
     } catch (error: unknown) {
       if (isUniqueViolation(error)) {
         throw new BadRequestException(
@@ -196,9 +242,47 @@ export class UsersService {
       throw new NotFoundException('User not found in the system');
     }
 
-    await this.prisma.user.delete({
-      where: { id },
-    });
+    const affectedProfiles = await this.prisma.$transaction(
+      async (tx) => {
+        const lockedUser = await tx.$queryRaw<
+          { id: string }[]
+        >`SELECT id FROM \`User\` WHERE id = ${id} FOR UPDATE`;
+        if (!lockedUser.length)
+          throw new NotFoundException('User not found in the system');
+        const reviews = await tx.review.findMany({
+          where: { patientId: id },
+          select: { doctorProfileId: true },
+          orderBy: { doctorProfileId: 'asc' },
+        });
+        const profiles: string[] = [];
+        for (const doctorProfileId of new Set(
+          reviews.map((review) => review.doctorProfileId),
+        )) {
+          if (await lockDoctorProfile(tx, doctorProfileId))
+            profiles.push(doctorProfileId);
+        }
+        await tx.user.delete({ where: { id } });
+        for (const doctorProfileId of profiles)
+          await updateDoctorRating(tx, doctorProfileId);
+        return profiles;
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        timeout: 8_000,
+      },
+    );
+    this.notificationsGateway.disconnectUser(id);
+    await Promise.all(
+      affectedProfiles.map(async (doctorProfileId) => {
+        try {
+          await this.searchIndexer.upsertDoctorProfile(doctorProfileId);
+        } catch {
+          this.logger.warn(
+            'Doctor rating search update could not be delivered.',
+          );
+        }
+      }),
+    );
 
     return {
       message: 'User deleted successfully',

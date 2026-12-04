@@ -1,15 +1,23 @@
 import {
-  Injectable,
   BadRequestException,
-  NotFoundException,
-  ConflictException,
+  Injectable,
   Logger,
+  NotFoundException,
 } from '@nestjs/common';
-import { PrismaService } from 'src/prisma/prisma.service';
-import { CreateReviewDto } from './dto/create-review.dto';
+import { AppointmentStatus, NotificationType, Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
-import { NotificationType } from '@prisma/client';
 import { CareSearchIndexer } from '../search/indexes/care-search.indexer';
+import { CreateReviewDto } from './dto/create-review.dto';
+import { lockDoctorProfile, updateDoctorRating } from './review-rating';
+
+const reviewSelect = {
+  id: true,
+  rating: true,
+  comment: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.ReviewSelect;
 
 @Injectable()
 export class ReviewsService {
@@ -17,222 +25,144 @@ export class ReviewsService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly notificationsService: NotificationsService,
-    private readonly careSearchIndexer: CareSearchIndexer,
-  ) { }
+    private readonly notifications: NotificationsService,
+    private readonly searchIndexer: CareSearchIndexer,
+  ) {}
 
-  /**
-   * Create or update review
-   */
+  private async lockPatient(tx: Prisma.TransactionClient, patientId: string) {
+    const rows = await tx.$queryRaw<
+      { id: string }[]
+    >`SELECT id FROM \`User\` WHERE id = ${patientId} FOR UPDATE`;
+    if (!rows.length) throw new NotFoundException('Patient not found.');
+  }
+
+  private async indexDoctor(doctorProfileId: string) {
+    try {
+      await this.searchIndexer.upsertDoctorProfile(doctorProfileId);
+    } catch {
+      this.logger.warn('Doctor rating search update could not be delivered.');
+    }
+  }
+
   async createOrUpdateReview(patientId: string, dto: CreateReviewDto) {
-    // Validate doctor profile
-    const doctorProfile = await this.prisma.doctorProfile.findUnique({
-      where: { id: dto.doctorProfileId },
-      include: { user: true },
-    });
+    const { doctorProfileId, rating, comment } = dto;
+    const { review, doctorUserId } = await this.prisma.$transaction(
+      async (tx) => {
+        await this.lockPatient(tx, patientId);
+        const doctor = await lockDoctorProfile(tx, doctorProfileId);
+        if (!doctor) throw new NotFoundException('Doctor profile not found.');
 
-    if (!doctorProfile) {
-      throw new NotFoundException('Doctor profile not found');
-    }
+        const visit = await tx.appointment.findFirst({
+          where: {
+            patientId,
+            doctorProfileId,
+            status: AppointmentStatus.COMPLETED,
+          },
+          select: { id: true },
+        });
+        if (!visit) {
+          throw new BadRequestException(
+            'You must have a completed appointment with this doctor to leave a review.',
+          );
+        }
 
-    // Check if patient has appointment with this doctor
-    const appointment = await this.prisma.appointment.findFirst({
-      where: {
-        patientId,
-        doctorProfileId: dto.doctorProfileId,
-        status: 'COMPLETED',
+        const review = await tx.review.upsert({
+          where: { patientId_doctorProfileId: { patientId, doctorProfileId } },
+          create: { patientId, doctorProfileId, rating, comment },
+          update: { rating, comment },
+          select: reviewSelect,
+        });
+        await updateDoctorRating(tx, doctorProfileId);
+        return { review, doctorUserId: doctor.userId };
       },
-    });
-
-    if (!appointment) {
-      throw new BadRequestException(
-        'You must have a completed appointment with this doctor to leave a review',
-      );
-    }
-
-    // Check if review already exists
-    const existingReview = await this.prisma.review.findUnique({
-      where: {
-        patientId_doctorProfileId: {
-          patientId,
-          doctorProfileId: dto.doctorProfileId,
-        },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        timeout: 8_000,
       },
-    });
+    );
 
-    let review;
-    if (existingReview) {
-      // Update existing review
-      review = await this.prisma.review.update({
-        where: { id: existingReview.id },
-        data: {
-          rating: dto.rating,
-          comment: dto.comment,
-        },
-        include: {
-          patient: true,
-        },
-      });
-      this.logger.log(`Review updated: ${review.id}`);
-    } else {
-      // Create new review
-      review = await this.prisma.review.create({
-        data: {
-          patientId,
-          doctorProfileId: dto.doctorProfileId,
-          rating: dto.rating,
-          comment: dto.comment,
-        },
-        include: {
-          patient: true,
-        },
-      });
-      this.logger.log(`Review created: ${review.id}`);
-    }
-
-    // Recalculate doctor's rating
-    await this.recalculateDoctorRating(dto.doctorProfileId);
-
-    // Send notification to doctor
-    await this.notificationsService.createNotification({
-      userId: doctorProfile.userId,
-      type: NotificationType.REVIEW_RECEIVED,
-      title: 'New Review Received',
-      message: `${review.patient.fullName} has ${existingReview ? 'updated their' : 'left a'} review: ${dto.rating} stars`,
-      data: {
-        reviewId: review.id,
-        rating: dto.rating,
-        comment: dto.comment,
-      },
-    });
-
-    // Update search index
-    await this.careSearchIndexer.upsertDoctorProfile(dto.doctorProfileId);
-
+    await Promise.all([
+      this.indexDoctor(doctorProfileId),
+      this.notifications
+        .createNotification({
+          userId: doctorUserId,
+          type: NotificationType.REVIEW_RECEIVED,
+          title: 'Review received',
+          message: 'A patient left or updated a review.',
+          data: { reviewId: review.id, rating: review.rating },
+        })
+        .catch(() =>
+          this.logger.warn('Review notification could not be stored.'),
+        ),
+    ]);
     return review;
   }
 
-  /**
-   * Recalculate doctor's average rating
-   */
-  private async recalculateDoctorRating(doctorProfileId: string) {
-    const reviews = await this.prisma.review.findMany({
-      where: { doctorProfileId },
-      select: { rating: true },
-    });
-
-    if (reviews.length === 0) {
-      await this.prisma.doctorProfile.update({
-        where: { id: doctorProfileId },
-        data: { rating: 0, reviewsCount: 0 },
-      });
-      return;
-    }
-
-    const totalRating = reviews.reduce((sum, review) => sum + review.rating, 0);
-    const averageRating = totalRating / reviews.length;
-
-    await this.prisma.doctorProfile.update({
-      where: { id: doctorProfileId },
-      data: {
-        rating: Math.round(averageRating * 10) / 10, // Round to 1 decimal
-        reviewsCount: reviews.length,
-      },
-    });
-
-    this.logger.log(
-      `Doctor rating updated: ${doctorProfileId}, avg: ${averageRating}, count: ${reviews.length}`,
-    );
-  }
-
-  /**
-   * Get reviews for a doctor
-   */
-  async getDoctorReviews(doctorProfileId: string, page: number = 1, limit: number = 10) {
-    const skip = (page - 1) * limit;
-
+  async getDoctorReviews(doctorProfileId: string, page = 1, limit = 10) {
+    const where = { doctorProfileId };
     const [reviews, total] = await Promise.all([
       this.prisma.review.findMany({
-        where: { doctorProfileId },
-        include: {
-          patient: {
-            select: {
-              id: true,
-              fullName: true,
-              avatar: true,
-            },
-          },
-        },
-        orderBy: { createdAt: 'desc' },
-        skip,
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * limit,
         take: limit,
+        select: {
+          ...reviewSelect,
+          patient: { select: { fullName: true } },
+        },
       }),
-      this.prisma.review.count({ where: { doctorProfileId } }),
+      this.prisma.review.count({ where }),
     ]);
-
     return {
-      data: reviews,
-      meta: {
-        total,
-        page,
-        limit,
-        totalPages: Math.ceil(total / limit),
-      },
+      data: reviews.map(({ patient, ...review }) => ({
+        ...review,
+        patient: {
+          firstName: patient.fullName.trim().split(/\s+/)[0] || 'Patient',
+        },
+      })),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   }
 
-  /**
-   * Get patient's reviews
-   */
-  async getPatientReviews(patientId: string) {
+  getPatientReviews(patientId: string) {
     return this.prisma.review.findMany({
       where: { patientId },
-      include: {
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: {
+        ...reviewSelect,
         doctorProfile: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                fullName: true,
-                avatar: true,
-              },
-            },
-            specialty: true,
+          select: {
+            id: true,
+            user: { select: { id: true, fullName: true, avatar: true } },
+            specialty: { select: { id: true, name: true } },
           },
         },
       },
-      orderBy: { createdAt: 'desc' },
     });
   }
 
-  /**
-   * Delete review
-   */
   async deleteReview(patientId: string, reviewId: string) {
-    const review = await this.prisma.review.findUnique({
-      where: { id: reviewId },
-    });
+    const doctorProfileId = await this.prisma.$transaction(
+      async (tx) => {
+        await this.lockPatient(tx, patientId);
+        const review = await tx.review.findUnique({
+          where: { id: reviewId, patientId },
+          select: { doctorProfileId: true },
+        });
+        if (!review || !(await lockDoctorProfile(tx, review.doctorProfileId))) {
+          throw new NotFoundException('Review not found.');
+        }
+        await tx.review.delete({ where: { id: reviewId, patientId } });
+        await updateDoctorRating(tx, review.doctorProfileId);
+        return review.doctorProfileId;
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        timeout: 8_000,
+      },
+    );
 
-    if (!review) {
-      throw new NotFoundException('Review not found');
-    }
-
-    if (review.patientId !== patientId) {
-      throw new BadRequestException('You can only delete your own reviews');
-    }
-
-    await this.prisma.review.delete({
-      where: { id: reviewId },
-    });
-
-    // Recalculate rating
-    await this.recalculateDoctorRating(review.doctorProfileId);
-
-    // Update search index
-    await this.careSearchIndexer.upsertDoctorProfile(review.doctorProfileId);
-
-    this.logger.log(`Review deleted: ${reviewId}`);
-
+    await this.indexDoctor(doctorProfileId);
     return { message: 'Review deleted successfully' };
   }
 }

@@ -23,10 +23,7 @@ interface ErrorResponseBody {
 /**
  * Global filter that normalizes Prisma errors into consistent HTTP responses.
  */
-@Catch(
-  Prisma.PrismaClientKnownRequestError,
-  Prisma.PrismaClientValidationError,
-)
+@Catch(Prisma.PrismaClientKnownRequestError, Prisma.PrismaClientValidationError)
 export class PrismaExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger(PrismaExceptionFilter.name);
 
@@ -35,7 +32,7 @@ export class PrismaExceptionFilter implements ExceptionFilter {
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
 
-    const path = request?.url ?? '';
+    const path = request?.path ?? '';
 
     if (exception instanceof Prisma.PrismaClientKnownRequestError) {
       const body = this.buildKnownRequestErrorBody(exception, path);
@@ -44,9 +41,7 @@ export class PrismaExceptionFilter implements ExceptionFilter {
     }
 
     if (exception instanceof Prisma.PrismaClientValidationError) {
-      this.logger.warn(
-        'Prisma validation error on ' + path + ': ' + exception.message,
-      );
+      this.logger.warn('Prisma validation error on ' + path);
       const body: ErrorResponseBody = {
         statusCode: BAD_REQUEST_STATUS,
         message: 'Invalid request data',

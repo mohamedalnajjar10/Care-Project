@@ -10,6 +10,7 @@ export default async function DirectoryLayout({
       showAppointments={
         role === undefined || role === 'PATIENT' || role === 'DOCTOR'
       }
+      role={role}
     >
       {children}
     </SiteShell>

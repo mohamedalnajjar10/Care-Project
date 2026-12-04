@@ -10,4 +10,4 @@ import { NotificationsModule } from '../notifications/notifications.module';
   providers: [ReviewsService, PrismaService],
   exports: [ReviewsService],
 })
-export class ReviewsModule { }
+export class ReviewsModule {}

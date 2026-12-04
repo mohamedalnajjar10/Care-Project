@@ -1,0 +1,437 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import type { INestApplication } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import { Test } from '@nestjs/testing';
+import { AppointmentStatus, CallType, UserRole } from '@prisma/client';
+import { io } from 'socket.io-client';
+import request from 'supertest';
+import type { App } from 'supertest/types';
+import { AppModule } from '../src/app.module';
+import { configureApp } from '../src/app.setup';
+import { PaymobStrategy } from '../src/payments/strategies/paymob.strategy';
+import { PrismaService } from '../src/prisma/prisma.service';
+import { configureSocketAdapter } from '../src/redis/socket.adapter';
+
+describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
+  const paymobSecret = 'paymob-e2e-comms-secret';
+  const paymob = new PaymobStrategy(
+    new ConfigService({
+      NODE_ENV: 'test',
+      PAYMENTS_PAYMOB: 'true',
+      PAYMOB_SECRET_KEY: 'egy_sk_test_sample',
+      PAYMOB_PUBLIC_KEY: 'egy_pk_test_sample',
+      PAYMOB_HMAC_SECRET: paymobSecret,
+      PAYMOB_API_KEY: 'e2e-sample-key',
+      PAYMOB_INTEGRATION_ID: '74',
+      PAYMOB_WEBHOOK_URL:
+        'https://api.example.test/api/v1/payments/webhooks/paymob',
+      FRONTEND_URL: 'https://www.example.test',
+    }),
+  );
+
+  function signPaymobEvent(
+    orderId: number,
+    transactionId: number,
+    amount: number,
+  ) {
+    const created = '2026-11-29T10:20:24.215253';
+    const obj = {
+      amount_cents: amount,
+      created_at: created,
+      currency: 'EGP',
+      error_occured: false,
+      has_parent_transaction: false,
+      id: transactionId,
+      integration_id: 74,
+      is_3d_secure: true,
+      is_auth: false,
+      is_capture: false,
+      is_refunded: false,
+      is_standalone_payment: true,
+      is_voided: false,
+      order: { id: orderId },
+      owner: 79,
+      pending: false,
+      source_data: { pan: '2346', sub_type: 'MasterCard', type: 'card' },
+      success: true,
+    };
+    const values = [
+      amount,
+      created,
+      'EGP',
+      false,
+      false,
+      transactionId,
+      74,
+      true,
+      false,
+      false,
+      false,
+      true,
+      false,
+      orderId,
+      79,
+      false,
+      '2346',
+      'MasterCard',
+      'card',
+      true,
+    ];
+    const signature = createHmac('sha512', paymobSecret)
+      .update(values.join(''))
+      .digest('hex');
+    return { body: { type: 'TRANSACTION', obj }, signature };
+  }
+
+  let app: INestApplication<App>;
+  let prisma: PrismaService;
+  let prefix: string;
+
+  beforeAll(async () => {
+    const orderNum = 77000 + Math.floor(Math.random() * 10000);
+    const testingModule = await Test.createTestingModule({
+      imports: [AppModule],
+    })
+      .overrideProvider(PaymobStrategy)
+      .useValue(
+        Object.assign(paymob, {
+          createCheckout() {
+            return Promise.resolve({
+              orderId: String(orderNum),
+              checkoutUrl: 'https://eg.checkout.paymob.com/',
+            });
+          },
+        }),
+      )
+      .compile();
+
+    const config = testingModule.get(ConfigService);
+    const target = new URL(config.getOrThrow<string>('DATABASE_URL'));
+    if (
+      target.protocol !== 'mysql:' ||
+      target.host !== '127.0.0.1:33306' ||
+      target.pathname !== '/care_dev' ||
+      target.search
+    ) {
+      throw new Error('E2E tests require the local Care development database.');
+    }
+
+    prisma = testingModule.get(PrismaService);
+    app = testingModule.createNestApplication({ rawBody: true });
+    prefix = '/' + configureApp(app);
+    await configureSocketAdapter(app);
+    await app.listen(0, '127.0.0.1');
+    (app as unknown as { __testOrderNum?: number }).__testOrderNum = orderNum;
+  }, 30_000);
+
+  afterAll(async () => {
+    await app?.close();
+  });
+
+  function bearer(id: string) {
+    const secret = app
+      .get(ConfigService)
+      .getOrThrow<string>('JWT_ACCESS_SECRET');
+    return `Bearer ${app.get(JwtService).sign({ sub: id }, { secret, expiresIn: '5m' })}`;
+  }
+
+  it('opens chat, records 3% settlement, supports private attachments, and enforces call windows', async () => {
+    const orderNum =
+      (app as unknown as { __testOrderNum?: number }).__testOrderNum ?? 77101;
+    const txId = orderNum + 10000;
+    const now = new Date();
+    const visitTime = new Date(now.getTime() + 60_000);
+
+    const setup = await prisma.$transaction(async (tx) => {
+      const patient = await tx.user.create({
+        data: {
+          fullName: 'E2E Patient',
+          role: UserRole.PATIENT,
+          email: `${randomUUID()}@example.test`,
+          mobile: `+2010${Math.floor(10000000 + Math.random() * 89999999)}`,
+        },
+      });
+      const outsider = await tx.user.create({
+        data: { fullName: 'E2E Outsider', role: UserRole.PATIENT },
+      });
+      const doctor = await tx.user.create({
+        data: { fullName: 'Dr. E2E Comms', role: UserRole.DOCTOR },
+      });
+      const admin = await tx.user.create({
+        data: { fullName: 'E2E Admin', role: UserRole.ADMIN },
+      });
+      const specialty = await tx.specialty.create({
+        data: { name: `Spec-${randomUUID()}` },
+      });
+      const doctorProfile = await tx.doctorProfile.create({
+        data: {
+          userId: doctor.id,
+          specialtyId: specialty.id,
+          hospitalName: 'Nile Clinic',
+          workingHours: '09:00-17:00',
+          clinicTimezone: 'Africa/Cairo',
+          consultationFee: '200.00',
+        },
+      });
+      const slot = await tx.appointmentSlot.create({
+        data: {
+          doctorProfileId: doctorProfile.id,
+          startsAt: visitTime,
+          endsAt: new Date(visitTime.getTime() + 1_800_000),
+        },
+      });
+      const appointment = await tx.appointment.create({
+        data: {
+          patientId: patient.id,
+          doctorProfileId: doctorProfile.id,
+          slotId: slot.id,
+          appointmentDate: visitTime,
+          expiresAt: new Date(now.getTime() + 600_000),
+          quotedAmount: '200.00',
+          quotedCurrency: 'EGP',
+        },
+      });
+      await tx.slotReservation.create({
+        data: { slotId: slot.id, appointmentId: appointment.id },
+      });
+      return {
+        patient,
+        outsider,
+        doctor,
+        admin,
+        specialty,
+        doctorProfile,
+        appointment,
+      };
+    });
+
+    try {
+      const server = request(app.getHttpServer());
+      await server
+        .post(`${prefix}/payments/paymob/checkout`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({ appointmentId: setup.appointment.id })
+        .expect(200);
+
+      const event = signPaymobEvent(orderNum, txId, 20000);
+      await server
+        .post(`${prefix}/payments/webhooks/paymob`)
+        .query({ hmac: event.signature })
+        .send(event.body)
+        .expect(200);
+
+      // 1. Settlement 3% ledger recorded & Doctor/Admin lifecycle works
+      const settlementsRes = await server
+        .get(`${prefix}/doctor/settlements`)
+        .set('Authorization', bearer(setup.doctor.id))
+        .expect(200);
+      const settlementsBody = settlementsRes.body as {
+        data: {
+          id: string;
+          grossMinor: number;
+          platformFeeMinor: number;
+          netPayoutMinor: number;
+          status: string;
+        }[];
+      };
+      expect(settlementsBody.data[0]).toMatchObject({
+        grossMinor: 20000,
+        platformFeeMinor: 600,
+        netPayoutMinor: 19400,
+        status: 'DRAFT',
+      });
+      const settlement = settlementsBody.data[0];
+
+      await server
+        .get(`${prefix}/doctor/settlements`)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(403);
+
+      const year = Number(
+        new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Africa/Cairo',
+          year: 'numeric',
+        }).format(now),
+      );
+      const month = Number(
+        new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Africa/Cairo',
+          month: '2-digit',
+        }).format(now),
+      );
+      await server
+        .post(`${prefix}/admin/settlements/close-month`)
+        .set('Authorization', bearer(setup.admin.id))
+        .send({ year, month })
+        .expect(201);
+      await server
+        .post(`${prefix}/admin/settlements/${settlement.id}/mark-paid`)
+        .set('Authorization', bearer(setup.admin.id))
+        .send({ payoutReference: 'PAYMOB-PAYOUT-E2E-1' })
+        .expect(201)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({
+            status: 'PAID',
+            payoutReference: 'PAYMOB-PAYOUT-E2E-1',
+          }),
+        );
+
+      // 2. Chat conversation opened automatically after first paid booking
+      const convRes = await server
+        .get(`${prefix}/chat/conversations`)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(200);
+      const conversations = (convRes.body as { data: { id: string }[] }).data;
+      expect(conversations).toHaveLength(1);
+      const conversationId = conversations[0].id;
+
+      // Outsider blocked (anti-IDOR)
+      await server
+        .get(`${prefix}/chat/conversations/${conversationId}/messages`)
+        .set('Authorization', bearer(setup.outsider.id))
+        .expect(404);
+
+      // Socket.IO WS ticket + real-time chat message delivery
+      const ticketRes = await server
+        .post(`${prefix}/auth/ws-ticket`)
+        .set('Authorization', bearer(setup.doctor.id))
+        .expect(200);
+      const { ticket } = ticketRes.body as { ticket: string };
+      const doctorSocket = io(`${await app.getUrl()}/chat`, {
+        auth: { ticket },
+        autoConnect: false,
+        reconnection: false,
+      });
+
+      const receivedRealtime = new Promise<unknown>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error('Chat socket timed out')),
+          4000,
+        );
+        doctorSocket.once('connect_error', reject);
+        doctorSocket.once('message', (msg: unknown) => {
+          clearTimeout(timer);
+          resolve(msg);
+        });
+        doctorSocket.once('connect', () => {
+          doctorSocket.emit('joinConversation', { conversationId });
+        });
+      });
+      doctorSocket.connect();
+      await new Promise((r) => setTimeout(r, 150));
+
+      const cid = randomUUID();
+      const firstSend = await server
+        .post(`${prefix}/chat/conversations/${conversationId}/messages`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({ clientMessageId: cid, body: 'Hello Dr. E2E' })
+        .expect(201);
+      // Idempotent replay
+      const secondSend = await server
+        .post(`${prefix}/chat/conversations/${conversationId}/messages`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({ clientMessageId: cid, body: 'Hello Dr. E2E' })
+        .expect(201);
+      expect((secondSend.body as { id: string }).id).toBe(
+        (firstSend.body as { id: string }).id,
+      );
+      await expect(receivedRealtime).resolves.toMatchObject({
+        body: 'Hello Dr. E2E',
+      });
+      doctorSocket.disconnect();
+
+      // Private Attachment: presign -> upload -> confirm -> attach -> download-url
+      const presignRes = await server
+        .post(
+          `${prefix}/chat/conversations/${conversationId}/attachments/presign`,
+        )
+        .set('Authorization', bearer(setup.patient.id))
+        .send({
+          fileName: 'blood-test.png',
+          mimeType: 'image/png',
+          sizeBytes: 12,
+        })
+        .expect(201);
+      const presign = presignRes.body as {
+        attachment: { id: string };
+        uploadUrl: string;
+      };
+      const uploadUrl = new URL(presign.uploadUrl);
+      const pngBytes = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00,
+      ]);
+      await server
+        .put(`${uploadUrl.pathname}${uploadUrl.search}`)
+        .set('Content-Type', 'image/png')
+        .send(pngBytes)
+        .expect(200);
+      await server
+        .post(
+          `${prefix}/chat/conversations/${conversationId}/attachments/${presign.attachment.id}/confirm`,
+        )
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(200);
+      await server
+        .post(`${prefix}/chat/conversations/${conversationId}/messages`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({
+          clientMessageId: randomUUID(),
+          attachmentId: presign.attachment.id,
+        })
+        .expect(201);
+      await server
+        .get(
+          `${prefix}/chat/conversations/${conversationId}/attachments/${presign.attachment.id}/download-url`,
+        )
+        .set('Authorization', bearer(setup.doctor.id))
+        .expect(200);
+
+      // 3. Calls: start within window -> join -> end (outsider blocked)
+      await server
+        .post(`${prefix}/calls/appointments/${setup.appointment.id}/start`)
+        .set('Authorization', bearer(setup.outsider.id))
+        .send({ callType: CallType.VIDEO })
+        .expect(404);
+      const startCallRes = await server
+        .post(`${prefix}/calls/appointments/${setup.appointment.id}/start`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({ callType: CallType.VIDEO })
+        .expect(200);
+      const callId = (startCallRes.body as { session: { id: string } }).session
+        .id;
+      await server
+        .post(`${prefix}/calls/${callId}/join`)
+        .set('Authorization', bearer(setup.doctor.id))
+        .expect(200)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ session: { status: 'ACTIVE' } }),
+        );
+      await server
+        .post(`${prefix}/calls/${callId}/end`)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(200)
+        .expect(({ body }) => expect(body).toMatchObject({ status: 'ENDED' }));
+
+      // Verify confirmed status remained intact
+      const finalAppointment = await prisma.appointment.findUniqueOrThrow({
+        where: { id: setup.appointment.id },
+      });
+      expect(finalAppointment.status).toBe(AppointmentStatus.CONFIRMED);
+    } finally {
+      await prisma.user.deleteMany({
+        where: {
+          id: {
+            in: [
+              setup.patient.id,
+              setup.outsider.id,
+              setup.doctor.id,
+              setup.admin.id,
+            ],
+          },
+        },
+      });
+      await prisma.specialty.delete({ where: { id: setup.specialty.id } });
+    }
+  });
+});

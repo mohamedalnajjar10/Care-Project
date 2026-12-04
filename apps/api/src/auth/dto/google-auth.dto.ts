@@ -1,19 +1,19 @@
 import { IsEmail, IsNotEmpty, IsOptional, IsString } from 'class-validator';
 
 export class GoogleAuthDto {
-    @IsString()
-    @IsNotEmpty()
-    googleId: string;
+  @IsString()
+  @IsNotEmpty()
+  googleId: string;
 
-    @IsEmail()
-    @IsOptional()
-    email: string | null;
+  @IsEmail()
+  @IsOptional()
+  email: string | null;
 
-    @IsString()
-    @IsNotEmpty()
-    fullName: string;
+  @IsString()
+  @IsNotEmpty()
+  fullName: string;
 
-    @IsString()
-    @IsOptional()
-    avatar: string | null;
+  @IsString()
+  @IsOptional()
+  avatar: string | null;
 }

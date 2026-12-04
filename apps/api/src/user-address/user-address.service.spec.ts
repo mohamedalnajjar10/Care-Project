@@ -7,8 +7,6 @@ import { Prisma } from '@prisma/client';
 
 describe('UserAddressService', () => {
   let service: UserAddressService;
-  let prisma: PrismaService;
-  let mapsService: MapsService;
 
   const mockUserId = 'user-123';
   const mockAddressId = 'address-123';
@@ -24,8 +22,23 @@ describe('UserAddressService', () => {
   };
 
   // Mock Prisma with $transaction support
-  const mockPrismaService = {
-    $transaction: jest.fn().mockImplementation(async (cb) => cb(mockPrismaService)),
+  const mockPrismaService: {
+    $transaction: jest.Mock;
+    userAddress: {
+      create: jest.Mock;
+      findMany: jest.Mock;
+      findFirst: jest.Mock;
+      update: jest.Mock;
+      delete: jest.Mock;
+      count: jest.Mock;
+      updateMany: jest.Mock;
+    };
+  } = {
+    $transaction: jest
+      .fn()
+      .mockImplementation((cb: (tx: typeof mockPrismaService) => unknown) =>
+        cb(mockPrismaService),
+      ),
     userAddress: {
       create: jest.fn(),
       findMany: jest.fn(),
@@ -51,8 +64,6 @@ describe('UserAddressService', () => {
     }).compile();
 
     service = module.get<UserAddressService>(UserAddressService);
-    prisma = module.get<PrismaService>(PrismaService);
-    mapsService = module.get<MapsService>(MapsService);
     jest.clearAllMocks();
   });
 
@@ -61,37 +72,58 @@ describe('UserAddressService', () => {
   });
 
   describe('create', () => {
-    const createDto = { label: 'Work', latitude: 30.1, longitude: 31.2, isDefault: true };
+    const createDto = {
+      label: 'Work',
+      latitude: 30.1,
+      longitude: 31.2,
+      isDefault: true,
+    };
 
     it('should create an address and set it as default if requested', async () => {
-      mockPrismaService.userAddress.create.mockResolvedValue({ ...mockAddress, ...createDto });
+      mockPrismaService.userAddress.create.mockResolvedValue({
+        ...mockAddress,
+        ...createDto,
+      });
       mockPrismaService.userAddress.updateMany.mockResolvedValue({ count: 1 });
 
       const result = await service.create(mockUserId, createDto);
 
-      expect(prisma.userAddress.updateMany).toHaveBeenCalledWith({
+      expect(mockPrismaService.userAddress.updateMany).toHaveBeenCalledWith({
         where: { userId: mockUserId, isDefault: true },
         data: { isDefault: false },
       });
-      expect(prisma.userAddress.create).toHaveBeenCalled();
+      expect(mockPrismaService.userAddress.create).toHaveBeenCalled();
       expect(result.label).toEqual('Work');
     });
 
     it('should set as default automatically if it is the first address', async () => {
       mockPrismaService.userAddress.count.mockResolvedValue(0);
-      mockPrismaService.userAddress.create.mockResolvedValue({ ...mockAddress, isDefault: true });
+      mockPrismaService.userAddress.create.mockResolvedValue({
+        ...mockAddress,
+        isDefault: true,
+      });
 
-      await service.create(mockUserId, { label: 'Work', latitude: 30.1, longitude: 31.2 });
-      
-      expect(prisma.userAddress.create).toHaveBeenCalledWith(
-        expect.objectContaining({ data: expect.objectContaining({ isDefault: true }) })
+      await service.create(mockUserId, {
+        label: 'Work',
+        latitude: 30.1,
+        longitude: 31.2,
+      });
+
+      expect(mockPrismaService.userAddress.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({ isDefault: true }) as unknown,
+        }),
       );
     });
   });
 
   describe('createFromMap', () => {
     const mapDto = { latitude: 30.1, longitude: 31.2, label: 'Map Address' };
-    const mockResolvedAddress = { formattedAddress: '123 Main St', street: 'Main St', city: 'Cairo' };
+    const mockResolvedAddress = {
+      formattedAddress: '123 Main St',
+      street: 'Main St',
+      city: 'Cairo',
+    };
 
     it('should reverse geocode and create address', async () => {
       mockMapsService.reverseGeocode.mockResolvedValue(mockResolvedAddress);
@@ -100,11 +132,14 @@ describe('UserAddressService', () => {
 
       await service.createFromMap(mockUserId, mapDto);
 
-      expect(mapsService.reverseGeocode).toHaveBeenCalledWith(30.1, 31.2);
-      expect(prisma.userAddress.create).toHaveBeenCalledWith(
+      expect(mockMapsService.reverseGeocode).toHaveBeenCalledWith(30.1, 31.2);
+      expect(mockPrismaService.userAddress.create).toHaveBeenCalledWith(
         expect.objectContaining({
-          data: expect.objectContaining({ formattedAddress: '123 Main St', city: 'Cairo' })
-        })
+          data: expect.objectContaining({
+            formattedAddress: '123 Main St',
+            city: 'Cairo',
+          }) as unknown,
+        }),
       );
     });
   });
@@ -114,7 +149,7 @@ describe('UserAddressService', () => {
       mockPrismaService.userAddress.findMany.mockResolvedValue([mockAddress]);
       const result = await service.findAllByUser(mockUserId);
       expect(result).toEqual([mockAddress]);
-      expect(prisma.userAddress.findMany).toHaveBeenCalledWith({
+      expect(mockPrismaService.userAddress.findMany).toHaveBeenCalledWith({
         where: { userId: mockUserId },
         orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
       });
@@ -130,22 +165,32 @@ describe('UserAddressService', () => {
 
     it('should throw NotFoundException if address not found', async () => {
       mockPrismaService.userAddress.findFirst.mockResolvedValue(null);
-      await expect(service.findOneById(mockUserId, 'wrong-id')).rejects.toThrow(NotFoundException);
+      await expect(service.findOneById(mockUserId, 'wrong-id')).rejects.toThrow(
+        NotFoundException,
+      );
     });
   });
 
   describe('update', () => {
     it('should throw ForbiddenException if user does not own address', async () => {
       mockPrismaService.userAddress.findFirst.mockResolvedValue(null);
-      await expect(service.update(mockUserId, mockAddressId, { label: 'New' }))
-        .rejects.toThrow(ForbiddenException);
+      await expect(
+        service.update(mockUserId, mockAddressId, { label: 'New' }),
+      ).rejects.toThrow(ForbiddenException);
     });
 
     it('should update address successfully', async () => {
-      mockPrismaService.userAddress.findFirst.mockResolvedValue({ id: mockAddressId }); // Ownership pass
-      mockPrismaService.userAddress.update.mockResolvedValue({ ...mockAddress, label: 'New' });
+      mockPrismaService.userAddress.findFirst.mockResolvedValue({
+        id: mockAddressId,
+      }); // Ownership pass
+      mockPrismaService.userAddress.update.mockResolvedValue({
+        ...mockAddress,
+        label: 'New',
+      });
 
-      const result = await service.update(mockUserId, mockAddressId, { label: 'New' });
+      const result = await service.update(mockUserId, mockAddressId, {
+        label: 'New',
+      });
       expect(result.label).toEqual('New');
     });
   });
@@ -159,8 +204,10 @@ describe('UserAddressService', () => {
 
       await service.remove(mockUserId, mockAddressId);
 
-      expect(prisma.userAddress.delete).toHaveBeenCalledWith({ where: { id: mockAddressId } });
-      expect(prisma.userAddress.update).toHaveBeenCalledWith({
+      expect(mockPrismaService.userAddress.delete).toHaveBeenCalledWith({
+        where: { id: mockAddressId },
+      });
+      expect(mockPrismaService.userAddress.update).toHaveBeenCalledWith({
         where: { id: 'latest-address' },
         data: { isDefault: true },
       });
@@ -169,16 +216,21 @@ describe('UserAddressService', () => {
 
   describe('setDefault', () => {
     it('should clear old default and set new default', async () => {
-      mockPrismaService.userAddress.findFirst.mockResolvedValue({ id: mockAddressId }); // Ownership
-      mockPrismaService.userAddress.update.mockResolvedValue({ ...mockAddress, isDefault: true });
+      mockPrismaService.userAddress.findFirst.mockResolvedValue({
+        id: mockAddressId,
+      }); // Ownership
+      mockPrismaService.userAddress.update.mockResolvedValue({
+        ...mockAddress,
+        isDefault: true,
+      });
 
       await service.setDefault(mockUserId, mockAddressId);
 
-      expect(prisma.userAddress.updateMany).toHaveBeenCalledWith({
+      expect(mockPrismaService.userAddress.updateMany).toHaveBeenCalledWith({
         where: { userId: mockUserId, isDefault: true },
         data: { isDefault: false },
       });
-      expect(prisma.userAddress.update).toHaveBeenCalledWith({
+      expect(mockPrismaService.userAddress.update).toHaveBeenCalledWith({
         where: { id: mockAddressId },
         data: { isDefault: true },
       });

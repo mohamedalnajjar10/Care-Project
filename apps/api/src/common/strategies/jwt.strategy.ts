@@ -8,28 +8,28 @@ import { AUTH_ERROR_MESSAGES } from '../../auth/constants/auth.constants';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
-    constructor(
-        configService: ConfigService,
-        private readonly usersService: UsersService,
-    ) {
-        super({
-            jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
-            secretOrKey: configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
-            ignoreExpiration: false,
-        });
+  constructor(
+    configService: ConfigService,
+    private readonly usersService: UsersService,
+  ) {
+    super({
+      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
+      secretOrKey: configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
+      ignoreExpiration: false,
+    });
+  }
+
+  async validate(payload: JwtPayload) {
+    const user = await this.usersService.findById(payload.sub);
+
+    if (!user) {
+      throw new UnauthorizedException(AUTH_ERROR_MESSAGES.USER_NOT_FOUND);
     }
 
-    async validate(payload: JwtPayload) {
-        const user = await this.usersService.findById(payload.sub);
-
-        if (!user) {
-            throw new UnauthorizedException(AUTH_ERROR_MESSAGES.USER_NOT_FOUND);
-        }
-
-        if (!user.isActive) {
-            throw new UnauthorizedException(AUTH_ERROR_MESSAGES.ACCOUNT_DEACTIVATED);
-        }
-
-        return user;
+    if (!user.isActive) {
+      throw new UnauthorizedException(AUTH_ERROR_MESSAGES.ACCOUNT_DEACTIVATED);
     }
+
+    return user;
+  }
 }

@@ -1,36 +1,51 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, UseGuards } from '@nestjs/common';
-import { AuthService } from './auth.service';
-import { VerifyOtpDto } from './dto/verify-otp.dto';
-import { ResendOtpDto } from './dto/resend-otp.dto';
-import { RefreshTokenDto } from './dto/refresh-token.dto';
-import { CurrentUser } from '../common/decorators/current-user.decorator';
-import { RegisterDto } from './dto/register.dto';
-import { LoginDto } from './dto/login.dto';
-import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { ThrottlerGuard } from '@nestjs/throttler';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  NotFoundException,
+  Optional,
+  Post,
+  Req,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { AuthGuard } from '@nestjs/passport';
+import {
+  ApiExcludeEndpoint,
+  ApiOperation,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { User } from '@prisma/client';
-import { Req, Res } from '@nestjs/common';
-import type { Response, Request } from 'express';
+import type { Request, Response } from 'express';
+import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { GoogleAuthGuard } from '../common/guards/google-auth.guard';
 import { GoogleProfile } from '../common/interfaces/google-profile.interface';
-import { ApiExcludeEndpoint } from '@nestjs/swagger';
-import { AuthResponse } from './auth.types';
+import { WsTicketService } from '../realtime/ws-ticket.service';
+import { AuthService } from './auth.service';
+import { LoginDto } from './dto/login.dto';
+import { RefreshTokenDto } from './dto/refresh-token.dto';
+import { RegisterDto } from './dto/register.dto';
+import { ResendOtpDto } from './dto/resend-otp.dto';
+import { VerifyOtpDto } from './dto/verify-otp.dto';
 
 interface GoogleAuthRequest extends Request {
   user: GoogleProfile;
 }
 
-interface GoogleCallbackResponse extends AuthResponse {
-  message: string;
-}
-
 @ApiTags('Authentication')
 @Controller('auth')
-@UseGuards(ThrottlerGuard)
+@Throttle({ default: { limit: 10, ttl: 60_000 } })
 export class AuthController {
-  constructor(private readonly authService: AuthService) { }
-
+  constructor(
+    private readonly authService: AuthService,
+    @Optional() private readonly configService?: ConfigService,
+    @Optional() private readonly wsTickets?: WsTicketService,
+  ) {}
 
   @Post('sign-up')
   @HttpCode(HttpStatus.CREATED)
@@ -93,6 +108,7 @@ export class AuthController {
   }
 
   @Get('me')
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
   @HttpCode(HttpStatus.OK)
   @UseGuards(AuthGuard('jwt'))
   @ApiOperation({ summary: 'Get Current User' })
@@ -103,51 +119,60 @@ export class AuthController {
     return this.authService.me(user.id);
   }
 
+  @Post('ws-ticket')
+  @Throttle({ default: { limit: 120, ttl: 60_000 } })
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(AuthGuard('jwt'))
+  @ApiOperation({
+    summary: 'Issue a short-lived opaque ticket for WebSocket authentication',
+  })
+  async wsTicket(@CurrentUser() user: Pick<User, 'id'>) {
+    if (!this.wsTickets) {
+      throw new NotFoundException('Realtime ticket service unavailable.');
+    }
+    return this.wsTickets.issueTicket(user.id);
+  }
+
   @Get('google')
   @UseGuards(GoogleAuthGuard)
   @ApiOperation({ summary: 'Login with Google' })
   @ApiResponse({ status: 302, description: 'Redirects to Google login page' })
-  googleLogin(): void { }
+  googleLogin(): void {
+    if (this.configService?.get<string>('GOOGLE_AUTH_ENABLED') !== 'true') {
+      throw new NotFoundException('Google sign-in is disabled.');
+    }
+  }
 
   @Get('google/callback')
   @UseGuards(GoogleAuthGuard)
   @ApiExcludeEndpoint()
   async googleCallback(
     @Req() req: GoogleAuthRequest,
-  ): Promise<GoogleCallbackResponse> {
-    const authResponse = await this.authService.authenticateWithGoogle(req.user);
-
-    return {
-      message: 'Google login successful',
-      ...authResponse,
-    };
+    @Res() res: Response,
+  ): Promise<void> {
+    if (this.configService?.get<string>('GOOGLE_AUTH_ENABLED') !== 'true') {
+      throw new NotFoundException('Google sign-in is disabled.');
+    }
+    const authResponse = await this.authService.authenticateWithGoogle(
+      req.user,
+    );
+    const frontendUrl =
+      this.configService.get<string>('FRONTEND_URL') || 'http://localhost:3001';
+    const isProd = this.configService.get<string>('NODE_ENV') === 'production';
+    res.cookie('cure_access', authResponse.tokens.accessToken, {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 15 * 60 * 1000,
+    });
+    res.cookie('cure_refresh', authResponse.tokens.refreshToken, {
+      httpOnly: true,
+      secure: isProd,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: 30 * 24 * 60 * 60 * 1000,
+    });
+    res.redirect(new URL('/doctors', frontendUrl).href);
   }
-
-  // @Get('google/callback')
-  // @UseGuards(GoogleAuthGuard)
-  // @ApiExcludeEndpoint()
-  // async googleCallback(
-  //   @Req() req: Request,
-  //   @Res() res: Response,
-  // ): Promise<void> {
-  //   const profile = req.user as GoogleProfile;
-  //   const authResponse = await this.authService.googleAuth(profile);
-
-  //   const clientUrl = process.env.FRONTEND_GOOGLE_REDIRECT_URL;
-
-  //   if (clientUrl) {
-  //     const params = new URLSearchParams({
-  //       accessToken: authResponse.tokens.accessToken,
-  //       refreshToken: authResponse.tokens.refreshToken,
-  //     });
-  //     res.redirect(`${clientUrl}?${params.toString()}`);
-  //     return;
-  //   }
-
-  //   res.json({
-  //     message: 'Google login successful',
-  //     user: authResponse.user,
-  //     tokens: authResponse.tokens,
-  //   });
-  // }
 }

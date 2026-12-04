@@ -56,7 +56,8 @@ export class MapsService {
             addressdetails: 1,
           },
           headers: {
-            'User-Agent': 'care-project/1.0 (contact: support@care-project.local)',
+            'User-Agent':
+              'care-project/1.0 (contact: support@care-project.local)',
           },
           timeout: 10000,
         },
@@ -65,7 +66,9 @@ export class MapsService {
       const data = response.data;
 
       if (!data?.display_name) {
-        throw new BadRequestException('Unable to resolve address from location');
+        throw new BadRequestException(
+          'Unable to resolve address from location',
+        );
       }
 
       const address = data.address ?? {};

@@ -24,6 +24,8 @@ if (
   );
 }
 
+process.env.REDIS_URL ??= 'redis://127.0.0.1:36379';
+
 const steps = [
   ['docker', ['compose', 'up', '-d', '--wait', '--wait-timeout', '150']],
   ...['prisma:generate', 'db:migrate', 'db:seed'].map((script) => [

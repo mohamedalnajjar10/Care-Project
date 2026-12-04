@@ -1,11 +1,10 @@
 import { BadRequestException } from '@nestjs/common';
-import { UserRole } from '@prisma/client';
 import type { Request } from 'express';
 
 export interface AuthenticatedUser {
   id?: string;
   sub?: string;
-  role?: UserRole | string;
+  role?: string;
   mobile?: string | null;
 }
 

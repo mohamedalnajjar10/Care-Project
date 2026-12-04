@@ -3,7 +3,7 @@ import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
-import { OtpPurpose, UserRole } from '@prisma/client';
+import { OtpPurpose, type User, UserRole } from '@prisma/client';
 import { VerifyOtpDto } from './dto/verify-otp.dto';
 import { ResendOtpDto } from './dto/resend-otp.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
@@ -11,7 +11,6 @@ import { ThrottlerGuard } from '@nestjs/throttler';
 
 describe('AuthController', () => {
   let authController: AuthController;
-  let authService: AuthService;
 
   const mockAuthService = {
     signUp: jest.fn(),
@@ -42,7 +41,6 @@ describe('AuthController', () => {
       .compile();
 
     authController = module.get<AuthController>(AuthController);
-    authService = module.get<AuthService>(AuthService);
   });
 
   afterEach(() => {
@@ -55,7 +53,10 @@ describe('AuthController', () => {
 
   describe('signUp', () => {
     it('should call authService.signUp with dto and return result', async () => {
-      const dto: RegisterDto = { fullName: 'John Doe', mobile: '+201000000000' };
+      const dto: RegisterDto = {
+        fullName: 'John Doe',
+        mobile: '+201000000000',
+      };
       const expectedResult = {
         message: 'OTP sent successfully',
         mobile: dto.mobile,
@@ -67,7 +68,7 @@ describe('AuthController', () => {
 
       const result = await authController.signUp(dto);
 
-      expect(authService.signUp).toHaveBeenCalledWith(dto);
+      expect(mockAuthService.signUp).toHaveBeenCalledWith(dto);
       expect(result).toEqual(expectedResult);
     });
   });
@@ -86,7 +87,7 @@ describe('AuthController', () => {
 
       const result = await authController.signIn(dto);
 
-      expect(authService.signIn).toHaveBeenCalledWith(dto);
+      expect(mockAuthService.signIn).toHaveBeenCalledWith(dto);
       expect(result).toEqual(expectedResult);
     });
   });
@@ -113,7 +114,7 @@ describe('AuthController', () => {
 
       const result = await authController.verifyOtp(dto);
 
-      expect(authService.verifyOtp).toHaveBeenCalledWith(dto);
+      expect(mockAuthService.verifyOtp).toHaveBeenCalledWith(dto);
       expect(result).toEqual(expectedResult);
     });
   });
@@ -135,7 +136,7 @@ describe('AuthController', () => {
 
       const result = await authController.resendOtp(dto);
 
-      expect(authService.resendOtp).toHaveBeenCalledWith(dto);
+      expect(mockAuthService.resendOtp).toHaveBeenCalledWith(dto);
       expect(result).toEqual(expectedResult);
     });
   });
@@ -158,7 +159,9 @@ describe('AuthController', () => {
 
       const result = await authController.refresh(dto);
 
-      expect(authService.refreshToken).toHaveBeenCalledWith(dto.refreshToken);
+      expect(mockAuthService.refreshToken).toHaveBeenCalledWith(
+        dto.refreshToken,
+      );
       expect(result).toEqual(expectedResult);
     });
   });
@@ -172,18 +175,18 @@ describe('AuthController', () => {
 
       const result = await authController.logout(dto);
 
-      expect(authService.logout).toHaveBeenCalledWith(dto.refreshToken);
+      expect(mockAuthService.logout).toHaveBeenCalledWith(dto.refreshToken);
       expect(result).toEqual(expectedResult);
     });
   });
 
   describe('me', () => {
     it('should call authService.me with the extracted user ID from the request user object', async () => {
-      const reqUser = {
+      const reqUser: Pick<User, 'id' | 'role' | 'mobile'> = {
         id: 'user-id-123',
         role: UserRole.PATIENT,
         mobile: '+201000000000',
-      } as any;
+      };
 
       const expectedResult = {
         id: 'user-id-123',
@@ -197,7 +200,7 @@ describe('AuthController', () => {
 
       const result = await authController.me(reqUser);
 
-      expect(authService.me).toHaveBeenCalledWith(reqUser.id);
+      expect(mockAuthService.me).toHaveBeenCalledWith(reqUser.id);
       expect(result).toEqual(expectedResult);
     });
   });

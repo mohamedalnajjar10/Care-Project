@@ -164,8 +164,15 @@ async function seed() {
     await prisma.appointmentSlot.createMany({
       data: profiles.flatMap((doctor) =>
         Array.from({ length: 12 }, (_, index) => {
-          const start = firstDay.getTime() + Math.floor(index / 4) * 86_400_000 + (index % 4) * halfHour;
-          return { doctorProfileId: doctor.id, startsAt: new Date(start), endsAt: new Date(start + halfHour) };
+          const start =
+            firstDay.getTime() +
+            Math.floor(index / 4) * 86_400_000 +
+            (index % 4) * halfHour;
+          return {
+            doctorProfileId: doctor.id,
+            startsAt: new Date(start),
+            endsAt: new Date(start + halfHour),
+          };
         }),
       ),
       skipDuplicates: true,
@@ -173,11 +180,10 @@ async function seed() {
     const task = await meili
       .getIndex()
       .addDocuments([
-        ...Array.from(
-          categories.values(),
-          CareSearchMapper.specialtyToDocument,
+        ...Array.from(categories.values(), (category) =>
+          CareSearchMapper.specialtyToDocument(category),
         ),
-        ...profiles.map(CareSearchMapper.doctorToDocument),
+        ...profiles.map((doctor) => CareSearchMapper.doctorToDocument(doctor)),
       ]);
     await meili.waitForTask(task.taskUid);
     console.log('Development accounts and the search directory are ready.');

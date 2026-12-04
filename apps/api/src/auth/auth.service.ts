@@ -4,21 +4,25 @@ import {
   HttpException,
   HttpStatus,
   Injectable,
-  NotFoundException,
+  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService, JwtSignOptions } from '@nestjs/jwt';
-import { OtpPurpose, type Prisma, User } from '@prisma/client';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { OtpPurpose, Prisma, User } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
-import { randomInt, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { UsersService } from 'src/user/user.service';
 import { GoogleProfile } from '../common/interfaces/google-profile.interface';
 import { JwtPayload } from '../common/interfaces/jwt-payload.interface';
 import { SmsService } from '../sms/sms.service';
 import { AuthResponse, AuthTokens } from './auth.types';
-import { AUTH_CONSTANTS, AUTH_ERROR_MESSAGES } from './constants/auth.constants';
+import {
+  AUTH_CONSTANTS,
+  AUTH_ERROR_MESSAGES,
+} from './constants/auth.constants';
 import { LoginDto } from './dto/login.dto';
 import { RegisterDto } from './dto/register.dto';
 import { ResendOtpDto } from './dto/resend-otp.dto';
@@ -35,6 +39,8 @@ class TooManyRequestsException extends HttpException {
 
 @Injectable()
 export class AuthService {
+  private readonly logger = new Logger(AuthService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly usersService: UsersService,
@@ -44,28 +50,28 @@ export class AuthService {
   ) {}
 
   private normalizeMobile(mobile: string): string {
-    let normalized = mobile.replace(/\s/g, '').replace(/-/g, '');
-
-    if (normalized.startsWith('0')) {
-      normalized = '+20' + normalized.slice(1);
+    const compact = mobile.replace(/[\s().-]/g, '');
+    const egyptian = /^(?:\+?20|0)?(1[0125]\d{8})$/.exec(compact);
+    if (egyptian) return '+20' + egyptian[1];
+    // Existing development accounts use reserved international example numbers.
+    if (
+      this.configService.get('NODE_ENV') !== 'production' &&
+      /^\+[1-9]\d{7,14}$/.test(compact)
+    ) {
+      return compact;
     }
-
-    if (!normalized.startsWith('+')) {
-      normalized = '+' + normalized;
-    }
-
-    return normalized;
+    throw new BadRequestException('Enter a valid Egyptian mobile number.');
   }
 
   private generateOtpCode(length: number): string {
     return String(randomInt(10 ** (length - 1), 10 ** length));
   }
 
-  private async hashValue(value: string): Promise<string> {
+  private hashValue(value: string): Promise<string> {
     return bcrypt.hash(value, AUTH_CONSTANTS.BCRYPT_ROUNDS);
   }
 
-  private async compareValue(value: string, hash: string): Promise<boolean> {
+  private compareValue(value: string, hash: string): Promise<boolean> {
     return bcrypt.compare(value, hash);
   }
 
@@ -179,63 +185,74 @@ export class AuthService {
     }
   }
 
-  private async invalidateOldOtps(mobile: string, purpose: OtpPurpose) {
-    await this.prisma.otpCode.updateMany({
-      where: {
-        mobile,
-        purpose,
-        consumedAt: null,
-      },
-      data: {
-        consumedAt: new Date(),
-      },
-    });
-  }
-
   private async createAndSendOtp(
     mobile: string,
     purpose: OtpPurpose,
     userId?: string,
   ) {
     await this.checkAttempts(mobile, purpose);
-
-    const latestOtp = await this.prisma.otpCode.findFirst({
-      where: {
-        mobile,
-        purpose,
-        consumedAt: null,
-      },
-      orderBy: {
-        createdAt: 'desc',
-      },
-    });
-
-    if (latestOtp?.resendAllowedAt && latestOtp.resendAllowedAt > new Date()) {
-      throw new TooManyRequestsException(
-        `Resend allowed after ${latestOtp.resendAllowedAt.toISOString()}`,
-      );
-    }
-
-    await this.invalidateOldOtps(mobile, purpose);
-
     const code = this.generateOtpCode(AUTH_CONSTANTS.OTP_LENGTH);
     const hashedCode = await this.hashValue(code);
+    const now = new Date();
 
-    await this.prisma.otpCode.create({
-      data: {
-        mobile,
-        purpose,
-        hashedCode,
-        userId,
-        expiresAt: this.getOtpExpiresAt(),
-        resendAllowedAt: this.getOtpResendAllowedAt(),
+    await this.prisma.$transaction(
+      async (tx) => {
+        const attempt = await tx.otpAttempt.upsert({
+          where: { mobile_purpose: { mobile, purpose } },
+          create: { mobile, purpose },
+          update: { updatedAt: now },
+        });
+        if (attempt?.blockedUntil && attempt.blockedUntil > now) {
+          throw new TooManyRequestsException();
+        }
+        const latestOtp = await tx.otpCode.findFirst({
+          where: { mobile, purpose, consumedAt: null },
+          orderBy: { createdAt: 'desc' },
+          select: { resendAllowedAt: true },
+        });
+        if (latestOtp?.resendAllowedAt && latestOtp.resendAllowedAt > now) {
+          throw new TooManyRequestsException(
+            `Resend allowed after ${latestOtp.resendAllowedAt.toISOString()}`,
+          );
+        }
+        await tx.otpCode.updateMany({
+          where: { mobile, purpose, consumedAt: null },
+          data: { consumedAt: now },
+        });
+        await tx.otpCode.create({
+          data: {
+            mobile,
+            purpose,
+            hashedCode,
+            userId,
+            expiresAt: this.getOtpExpiresAt(),
+            resendAllowedAt: this.getOtpResendAllowedAt(),
+          },
+        });
       },
-    });
+      {
+        timeout: 8_000,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
 
-    await this.smsService.sendOtp(mobile, code);
+    if (purpose === OtpPurpose.SIGN_UP) {
+      await this.smsService.sendOtp(mobile, code);
+    } else if (userId) {
+      setImmediate(() => {
+        void Promise.resolve()
+          .then(() => this.smsService.sendOtp(mobile, code))
+          .catch(() => {
+            this.logger.warn('Sign-in code delivery failed.');
+          });
+      });
+    }
 
     return {
-      message: 'OTP sent successfully',
+      message:
+        purpose === OtpPurpose.SIGN_IN
+          ? 'If this number is eligible, you will receive a verification code.'
+          : 'OTP sent successfully',
       mobile,
       purpose,
       expiresInSeconds: Number(
@@ -306,18 +323,12 @@ export class AuthService {
 
   async signIn(dto: LoginDto) {
     const mobile = this.normalizeMobile(dto.mobile);
-
     const user = await this.usersService.findByMobile(mobile);
-
-    if (!user) {
-      throw new NotFoundException(AUTH_ERROR_MESSAGES.USER_NOT_FOUND);
-    }
-
-    if (!user.isActive) {
-      throw new ForbiddenException(AUTH_ERROR_MESSAGES.ACCOUNT_DEACTIVATED);
-    }
-
-    return this.createAndSendOtp(mobile, OtpPurpose.SIGN_IN, user.id);
+    return this.createAndSendOtp(
+      mobile,
+      OtpPurpose.SIGN_IN,
+      user?.isActive ? user.id : undefined,
+    );
   }
 
   async resendOtp(dto: ResendOtpDto) {
@@ -335,16 +346,7 @@ export class AuthService {
       return this.createAndSendOtp(mobile, OtpPurpose.SIGN_UP);
     }
 
-    const user = await this.usersService.findByMobile(mobile);
-    if (!user) {
-      throw new BadRequestException(AUTH_ERROR_MESSAGES.USER_NOT_FOUND);
-    }
-
-    if (!user.isActive) {
-      throw new ForbiddenException(AUTH_ERROR_MESSAGES.ACCOUNT_DEACTIVATED);
-    }
-
-    return this.createAndSendOtp(mobile, OtpPurpose.SIGN_IN, user.id);
+    return this.signIn({ mobile });
   }
 
   async verifyOtp(dto: VerifyOtpDto): Promise<AuthResponse> {
@@ -363,25 +365,21 @@ export class AuthService {
       },
     });
 
-    if (!otp) {
-      throw new BadRequestException(AUTH_ERROR_MESSAGES.NO_OTP_FOUND);
-    }
-
-    if (otp.expiresAt < new Date()) {
-      throw new BadRequestException(AUTH_ERROR_MESSAGES.OTP_EXPIRED);
-    }
-
-    const isValid = await this.compareValue(dto.code, otp.hashedCode);
-    if (!isValid) {
+    const valid = otp && (await this.compareValue(dto.code, otp.hashedCode));
+    if (
+      !otp ||
+      !valid ||
+      otp.expiresAt <= new Date() ||
+      (dto.purpose === OtpPurpose.SIGN_IN && !otp.userId)
+    ) {
       await this.incrementAttempts(mobile, dto.purpose);
-      throw new BadRequestException(AUTH_ERROR_MESSAGES.OTP_INVALID);
+      throw new BadRequestException(
+        'The verification code is invalid or has expired.',
+      );
     }
-
-    if (dto.purpose === OtpPurpose.SIGN_UP) {
+    if (dto.purpose === OtpPurpose.SIGN_UP)
       return this.verifySignUpOtpTransactional(mobile, otp.id);
-    }
-
-    return this.verifySignInOtpTransactional(mobile, otp.id);
+    return this.verifySignInOtpTransactional(mobile, otp.id, otp.userId);
   }
 
   private async verifySignUpOtpTransactional(
@@ -449,18 +447,14 @@ export class AuthService {
   private async verifySignInOtpTransactional(
     mobile: string,
     otpId: string,
+    userId: string | null,
   ): Promise<AuthResponse> {
     return this.prisma.$transaction(async (tx) => {
-      const user = await tx.user.findUnique({
-        where: { mobile },
-      });
-
-      if (!user) {
-        throw new BadRequestException(AUTH_ERROR_MESSAGES.USER_NOT_FOUND);
-      }
-
-      if (!user.isActive) {
-        throw new ForbiddenException(AUTH_ERROR_MESSAGES.ACCOUNT_DEACTIVATED);
+      const user = await tx.user.findUnique({ where: { mobile } });
+      if (!user?.isActive || user.id !== userId) {
+        throw new BadRequestException(
+          'The verification code is invalid or has expired.',
+        );
       }
 
       await this.consumeOtp(tx, otpId);
@@ -522,7 +516,9 @@ export class AuthService {
 
   async refreshToken(refreshToken: string): Promise<AuthResponse> {
     const stored = await this.prisma.refreshToken.findUnique({
-      where: { token: refreshToken },
+      where: {
+        tokenHash: createHash('sha256').update(refreshToken).digest('hex'),
+      },
       include: { user: true },
     });
 
@@ -557,19 +553,13 @@ export class AuthService {
   }
 
   async logout(refreshToken: string) {
-    const stored = await this.prisma.refreshToken.findUnique({
-      where: { token: refreshToken },
+    await this.prisma.refreshToken.updateMany({
+      where: {
+        tokenHash: createHash('sha256').update(refreshToken).digest('hex'),
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
     });
-
-    if (stored && !stored.revokedAt) {
-      await this.prisma.refreshToken.update({
-        where: { id: stored.id },
-        data: {
-          revokedAt: new Date(),
-        },
-      });
-    }
-
     return { message: 'Logged out successfully' };
   }
 
@@ -682,7 +672,7 @@ export class AuthService {
     return this.sanitizeUser(user);
   }
 
-  private sanitizeUser(user: User) {
+  private sanitizeUser(user: Omit<User, 'googleId'>) {
     return {
       id: user.id,
       fullName: user.fullName,
@@ -747,16 +737,55 @@ export class AuthService {
 
     await db.refreshToken.create({
       data: {
-        token,
+        tokenHash: createHash('sha256').update(token).digest('hex'),
         userId,
         expiresAt: new Date(decoded.exp * 1000),
       },
     });
   }
 
+  @Cron(CronExpression.EVERY_DAY_AT_3AM, {
+    timeZone: 'UTC',
+    waitForCompletion: true,
+  })
   async cleanupExpiredTokens(): Promise<void> {
-    await this.prisma.refreshToken.deleteMany({
-      where: { expiresAt: { lt: new Date() } },
-    });
+    const started = Date.now();
+    try {
+      const deleted = await this.prisma.$transaction(
+        async (tx) => {
+          const [{ acquired }] = await tx.$queryRaw<
+            { acquired: bigint | number | null }[]
+          >`SELECT GET_LOCK(CONCAT(DATABASE(), ':cure-auth-cleanup'), 0) AS acquired`;
+          if (Number(acquired) !== 1) return null;
+          try {
+            const refreshTokens = await tx.$executeRaw`DELETE FROM RefreshToken
+            WHERE expiresAt <= UTC_TIMESTAMP(3) ORDER BY expiresAt LIMIT 1000`;
+            const otpCodes = await tx.$executeRaw`DELETE FROM OtpCode
+            WHERE expiresAt <= UTC_TIMESTAMP(3) OR consumedAt IS NOT NULL
+            ORDER BY expiresAt LIMIT 1000`;
+            const pendingRegistrations =
+              await tx.$executeRaw`DELETE FROM PendingRegistration
+            WHERE updatedAt <= UTC_TIMESTAMP(3) - INTERVAL 1 DAY
+            ORDER BY updatedAt LIMIT 1000`;
+            return { refreshTokens, otpCodes, pendingRegistrations };
+          } finally {
+            await tx.$queryRaw`SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':cure-auth-cleanup'))`;
+          }
+        },
+        {
+          timeout: 8_000,
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+        },
+      );
+      if (deleted) {
+        this.logger.log({
+          event: 'auth_retention_cleanup',
+          ...deleted,
+          durationMs: Date.now() - started,
+        });
+      }
+    } catch {
+      this.logger.warn('Expired auth record cleanup failed.');
+    }
   }
 }

@@ -23,6 +23,9 @@ export async function GET(request: NextRequest, { params }: Context) {
       headers: bearer(token),
     });
   }
+  if (segments.length === 2 && uuidPattern.test(segments[0]) && segments[1] === 'payment') {
+    return upstream(`/payments/appointment/${segments[0]}`, { headers: bearer(token) });
+  }
   if (segments.length) return json({ message: 'Page not found.' }, 404);
   const query = new URLSearchParams({ limit: '10' });
   for (const key of ['page', 'status']) {
@@ -41,6 +44,13 @@ async function mutate(request: NextRequest, { params }: Context) {
   if (!token) return json({ message: 'Please sign in.' }, 401);
   const { segments = [] } = await params;
   const [id, action] = segments;
+  if (request.method === 'POST' && segments.length === 2 && uuidPattern.test(id) && action === 'payment') {
+    return upstream('/payments/paymob/checkout', {
+      method: 'POST',
+      headers: { ...bearer(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ appointmentId: id }),
+    });
+  }
   let path: string;
   if (request.method === 'POST' && !segments.length) path = '/appointments';
   else if (
@@ -57,6 +67,13 @@ async function mutate(request: NextRequest, { params }: Context) {
     request.method === 'PATCH'
   ) {
     path = `/appointments/${id}/reschedule`;
+  } else if (
+    segments.length === 2 &&
+    uuidPattern.test(id) &&
+    action === 'complete' &&
+    request.method === 'POST'
+  ) {
+    path = `/appointments/${id}/complete`;
   } else return json({ message: 'Page not found.' }, 404);
   const key = request.headers.get('idempotency-key');
   return upstream(path, {

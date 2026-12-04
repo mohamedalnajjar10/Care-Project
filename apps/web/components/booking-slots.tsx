@@ -9,6 +9,7 @@ import {
   type Availability,
 } from '../lib/booking';
 import { errorMessage, RequestError } from '../lib/client-api';
+import { PaymobCheckoutControl } from './paymob-checkout-control';
 
 export function BookingSlots({
   doctorId,
@@ -122,9 +123,24 @@ export function BookingSlots({
               Choose a new time
             </button>
           ) : (
-            <Link href="/appointments" className="button primary">
-              My appointments
-            </Link>
+            <div className="booking-actions">
+              {result.status === 'PENDING' && (
+                <PaymobCheckoutControl
+                  appointmentId={result.id}
+                  label="Pay now"
+                />
+              )}
+              <Link
+                href="/appointments"
+                className={
+                  result.status === 'PENDING'
+                    ? 'button secondary'
+                    : 'button primary'
+                }
+              >
+                My appointments
+              </Link>
+            </div>
           )}
         </>
       ) : loadError ? (

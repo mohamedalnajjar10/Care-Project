@@ -785,6 +785,7 @@ h3 {
 }
 .profile-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 15px;
   padding: 22px;
   border: 1px solid var(--line);
@@ -991,4 +992,218 @@ h3 {
 
 .header-row nav {
   flex-wrap: wrap;
+}
+
+.nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--blue);
+  color: var(--white);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-badge,
+.fee-chip,
+.payment-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.875rem;
+  background: #edf3fc;
+  color: var(--ink);
+  border: 1px solid var(--blue-border);
+}
+
+.muted-note {
+  color: var(--muted, #516075);
+  font-size: 0.92rem;
+}
+
+.checkout-control {
+  display: grid;
+  gap: 10px;
+}
+
+.billing-form {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--blue-border);
+  border-radius: 12px;
+  background: #f8fbff;
+}
+
+.billing-form input,
+.billing-form select,
+.billing-form textarea,
+.form-stack input,
+.form-stack select,
+.form-stack textarea {
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--blue-border);
+  border-radius: 8px;
+  background: var(--white);
+  color: var(--ink);
+}
+
+.billing-grid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+}
+
+.form-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  position: relative;
+}
+
+.slot-list,
+.ledger-list,
+.notifications-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.slot-row,
+.notification-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--blue-border);
+  border-radius: 12px;
+  background: var(--white);
+}
+
+.notification-unread {
+  border-left: 4px solid var(--blue);
+  background: #f8fbff;
+}
+
+.chat-layout {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: minmax(240px, 310px) minmax(0, 1fr);
+  align-items: start;
+}
+
+.chat-sidebar,
+.chat-main,
+.message-thread,
+.message-bubble,
+.form-stack,
+.profile-panel {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-sidebar,
+.chat-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+
+.message-bubble .button {
+  white-space: normal;
+  text-align: left;
+  height: auto;
+  max-width: 100%;
+}
+
+.conversation-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.conversation-button {
+  width: 100%;
+  text-align: left;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--blue-border);
+  background: var(--white);
+  color: var(--ink);
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.conversation-button.active {
+  border-color: var(--blue);
+  background: #edf3fc;
+}
+
+.message-thread {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  max-height: 460px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 12px;
+  border: 1px solid var(--blue-border);
+  border-radius: 12px;
+  background: #f9fbff;
+}
+
+.message-bubble {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--blue-border);
+  background: var(--white);
+  max-width: min(520px, 100%);
+  overflow-wrap: anywhere;
+}
+
+.message-bubble.mine {
+  justify-self: end;
+  background: #e7f0ff;
+}
+
+.call-video-grid {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
+.call-video {
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border-radius: 12px;
+  background: #0f172a;
+  object-fit: cover;
+}
+
+@media (max-width: 768px) {
+  .chat-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }

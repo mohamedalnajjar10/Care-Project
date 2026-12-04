@@ -1,4 +1,5 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Cron, CronExpression } from '@nestjs/schedule';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { MeiliService } from '../meili/meili.service';
 import { CareSearchMapper } from './care-search.mapper';
@@ -6,18 +7,49 @@ import { CareSearchMapper } from './care-search.mapper';
 @Injectable()
 export class CareSearchIndexer implements OnModuleInit {
   private readonly logger = new Logger(CareSearchIndexer.name);
+  private ready = false;
+  private initializing = false;
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly meili: MeiliService,
   ) {}
 
-  async onModuleInit() {
-    await this.meili.ensureIndex();
-    await this.ensureSettings();
+  isReady(): boolean {
+    return this.ready;
+  }
+
+  async checkHealth(): Promise<'up' | 'degraded'> {
+    try {
+      await this.meili.client.health();
+      return this.ready ? 'up' : 'degraded';
+    } catch {
+      return 'degraded';
+    }
+  }
+
+  onModuleInit() {
+    void this.initialize();
+  }
+
+  @Cron(CronExpression.EVERY_MINUTE, { waitForCompletion: true })
+  async initialize() {
+    if (this.ready || this.initializing) return;
+    this.initializing = true;
+    try {
+      await this.ensureSettings();
+      this.ready = true;
+    } catch {
+      this.logger.warn(
+        'Search index is unavailable. The directory can use MySQL.',
+      );
+    } finally {
+      this.initializing = false;
+    }
   }
 
   async ensureSettings(): Promise<void> {
+    await this.meili.ensureIndex();
     const index = this.meili.getIndex();
     const task = await index.updateSettings({
       searchableAttributes: ['title', 'subtitle', 'tags'],
@@ -50,8 +82,10 @@ export class CareSearchIndexer implements OnModuleInit {
     ]);
 
     const documents = [
-      ...doctors.map(CareSearchMapper.doctorToDocument),
-      ...specialties.map(CareSearchMapper.specialtyToDocument),
+      ...doctors.map((doctor) => CareSearchMapper.doctorToDocument(doctor)),
+      ...specialties.map((specialty) =>
+        CareSearchMapper.specialtyToDocument(specialty),
+      ),
     ];
 
     this.logger.log(`Indexing ${documents.length} documents to Meilisearch`);
