@@ -20,6 +20,7 @@ import {
   UserRole,
 } from '@prisma/client';
 import { createHash } from 'node:crypto';
+import { withBackgroundJobLease } from '../prisma/background-job-lease';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { paymobReconciliationFailures } from '../payments/paymob-reconciliation';
@@ -559,32 +560,30 @@ export class AppointmentsService {
 
   @Cron('0 * * * * *', { waitForCompletion: true })
   async expirePendingAppointments() {
-    const [{ acquired }] = await this.prisma.$queryRaw<
-      { acquired: bigint | number | null }[]
-    >`SELECT GET_LOCK(CONCAT(DATABASE(), ':cure-expire-pending-appointments'), 0) AS acquired`;
-    if (Number(acquired) !== 1) return;
-    try {
-      const due = await this.prisma.slotReservation.findMany({
-        where: {
-          appointment: {
-            status: State.PENDING,
-            expiresAt: { lte: await this.now(this.prisma) },
+    await withBackgroundJobLease(
+      this.prisma,
+      'expire-pending-appointments',
+      900,
+      async () => {
+        const due = await this.prisma.slotReservation.findMany({
+          where: {
+            appointment: {
+              status: State.PENDING,
+              expiresAt: { lte: await this.now(this.prisma) },
+            },
           },
-        },
-        orderBy: [{ appointment: { expiresAt: 'asc' } }, { slotId: 'asc' }],
-        take: 100,
-        select: { slotId: true },
-      });
-      for (const { slotId } of due) {
-        await this.write(async (tx) => {
-          await this.lockSlots(tx, slotId);
-          await this.expireReservation(tx, slotId, await this.now(tx));
+          orderBy: [{ appointment: { expiresAt: 'asc' } }, { slotId: 'asc' }],
+          take: 100,
+          select: { slotId: true },
         });
-      }
-    } finally {
-      await this.prisma
-        .$queryRaw`SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':cure-expire-pending-appointments'))`;
-    }
+        for (const { slotId } of due) {
+          await this.write(async (tx) => {
+            await this.lockSlots(tx, slotId);
+            await this.expireReservation(tx, slotId, await this.now(tx));
+          });
+        }
+      },
+    );
   }
 
   private async list<T extends Prisma.AppointmentSelect>(

@@ -38,7 +38,13 @@ export async function GET(request: NextRequest, { params }: Context) {
   const { segments = [] } = await params;
 
   if (segments.length === 1 && segments[0] === 'conversations') {
-    return upstream('/chat/conversations', { headers: bearer(token) });
+    const query = new URLSearchParams();
+    for (const key of ['q', 'cursorUpdatedAt', 'cursorId', 'conversationId', 'patientId', 'doctorProfileId']) {
+      const value = request.nextUrl.searchParams.get(key);
+      if (value) query.set(key, value);
+    }
+    const suffix = query.size ? `?${query}` : '';
+    return upstream(`/chat/conversations${suffix}`, { headers: bearer(token) });
   }
   if (
     segments.length === 3 &&

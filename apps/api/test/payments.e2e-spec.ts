@@ -429,6 +429,54 @@ describe('Sandbox payment lifecycle (e2e)', () => {
       .send({ appointmentId });
   }
 
+  it('does not use a different paid booking when a Paymob return has no reference', async () => {
+    const f = await fixture();
+    try {
+      await prisma.user.update({
+        where: { id: f.patient.id },
+        data: {
+          email: `${f.patient.id}@example.test`,
+          mobile: '+201555500001',
+        },
+      });
+      await startPaymob(f.appointment.id, f.patient.id).expect(200);
+      const event = paymobEvent(19525);
+      const server = request(app.getHttpServer());
+      await server
+        .post(`${prefix}/payments/webhooks/paymob`)
+        .query({ hmac: event.signature })
+        .send(event.body)
+        .expect(200);
+      const unpaid = await prisma.appointment.create({
+        data: {
+          patientId: f.patient.id,
+          doctorProfileId: f.appointment.doctorProfileId,
+          appointmentDate: new Date(Date.now() + 86_400_000),
+          status: AppointmentStatus.PENDING,
+        },
+      });
+      const verify = (body: object) =>
+        server
+          .post(`${prefix}/payments/paymob/verify`)
+          .set('Authorization', token(f.patient.id))
+          .send(body)
+          .expect(200);
+      for (const context of [
+        {},
+        { appointmentId: unpaid.id },
+        { appointmentId: unpaid.id, orderId: '66901' },
+      ]) {
+        await verify(context).expect({ status: 'not_found' });
+      }
+      await verify({ appointmentId: f.appointment.id }).expect({
+        status: 'confirmed',
+        appointmentId: f.appointment.id,
+      });
+    } finally {
+      await f.cleanup();
+    }
+  });
+
   it('reports refund pending when the hold expires during checkout inquiry', async () => {
     const f = await fixture();
     await prisma.user.update({

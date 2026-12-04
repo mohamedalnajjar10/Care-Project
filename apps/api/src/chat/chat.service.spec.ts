@@ -192,7 +192,7 @@ describe('ChatService', () => {
     await expect(
       service.confirmAttachment('patient-1', 'conv-1', 'att-1'),
     ).rejects.toThrow(BadRequestException);
-    expect(deleteObject).toHaveBeenCalledWith('conversations/conv-1/att-1');
+    expect(deleteObject).not.toHaveBeenCalled();
   });
 
   it('paginates messages with keyset cursor', async () => {

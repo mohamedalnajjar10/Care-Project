@@ -1082,6 +1082,9 @@ test.describe('Cure Egypt Production E2E (Desktop + Mobile)', () => {
 
       // Return to appointments page -> verifies statusConfirmed + Paid (150.00 EGP).
       await patientPage.goto(`${webBase}/appointments?success=true`);
+      await expect(patientPage.getByText(/payment return has no reference/i)).toBeVisible();
+      await expect(patientPage.getByText(/Payment confirmed!/)).toHaveCount(0);
+      await patientPage.goto(`${webBase}/appointments?appointmentId=${farAppt.id}&success=true`);
       await expect(patientPage.getByText('Confirmed').first()).toBeVisible();
       await expect(patientPage.getByText('Paid (150.00 EGP)').first()).toBeVisible();
 
@@ -1140,6 +1143,18 @@ test.describe('Cure Egypt Production E2E (Desktop + Mobile)', () => {
       await patientPage.getByRole('button', { name: 'Send message' }).click();
       await expect(patientPage.getByText('Hello doctor from E2E')).toBeVisible();
 
+      const threadMessages = /\/api\/chat\/conversations\/[^/]+\/messages$/;
+      let droppedSendResponse = false;
+      await patientPage.route(threadMessages, async (route) => {
+        if (!droppedSendResponse && route.request().method() === 'POST') {
+          const response = await route.fetch();
+          expect(response.ok()).toBe(true);
+          droppedSendResponse = true;
+          await route.abort();
+        } else {
+          await route.continue();
+        }
+      });
       await patientPage.locator('input[type="file"]').setInputFiles({
         name: 'report.png',
         mimeType: 'image/png',
@@ -1148,6 +1163,11 @@ test.describe('Cure Egypt Production E2E (Desktop + Mobile)', () => {
       await expect(
         patientPage.getByRole('button', { name: /Download report\.png/i }),
       ).toBeVisible();
+
+      await patientPage.getByRole('button', { name: 'Retry attachment' }).click();
+      await expect(patientPage.getByRole('button', { name: 'Retry attachment' })).toHaveCount(0);
+      await expect(patientPage.getByRole('button', { name: /Download report\.png/i })).toHaveCount(1);
+      await patientPage.unroute(threadMessages);
 
       // 7. Cancel >48h paid appointment -> sees 70% refund message -> Refund pending (105.00 EGP).
       await patientPage.goto(`${webBase}/appointments`);

@@ -1,5 +1,6 @@
 import type { Metadata } from 'next';
 import { redirect } from 'next/navigation';
+import { uuidPattern } from '../../../lib/contracts';
 import { AppointmentList } from '../../../components/appointment-list';
 import type { AppointmentTab, PaymobReturnContext } from '../../../lib/booking';
 import {
@@ -36,10 +37,23 @@ export default async function AppointmentsPage({
       ? requested
       : 1;
   const activeTab = parseTab(params.tab);
+  const appointmentId =
+    typeof params.appointmentId === 'string' && uuidPattern.test(params.appointmentId)
+      ? params.appointmentId
+      : undefined;
+  const transactionId = numericParam(params.id);
+  const orderId = numericParam(params.order);
+  const success = booleanParam(params.success);
+  const pending = booleanParam(params.pending);
   if (!(await accessToken()) && !(await refreshToken())) {
     const nextParams = new URLSearchParams();
     if (activeTab !== 'active') nextParams.set('tab', activeTab);
     if (page > 1) nextParams.set('page', String(page));
+    for (const [key, value] of Object.entries({
+      appointmentId, id: transactionId, order: orderId, success, pending,
+    })) {
+      if (value) nextParams.set(key, value);
+    }
     const nextUrl = nextParams.size
       ? `/appointments?${nextParams}`
       : '/appointments';
@@ -51,23 +65,20 @@ export default async function AppointmentsPage({
   }
   const restricted =
     role !== undefined && role !== 'PATIENT' && role !== 'DOCTOR';
-  const transactionId = numericParam(params.id);
-  const orderId = numericParam(params.order);
-  const success = booleanParam(params.success);
-  const pending = booleanParam(params.pending);
   const hasPaymobReturn = Boolean(
-    transactionId ||
+    appointmentId ||
+      transactionId ||
       orderId ||
       success !== undefined ||
       pending !== undefined ||
       typeof params.merchant_order_id === 'string',
   );
   const paymobReturn: PaymobReturnContext | undefined = hasPaymobReturn
-    ? { transactionId, orderId, success, pending }
+    ? { appointmentId, transactionId, orderId, success, pending }
     : undefined;
   return (
     <AppointmentList
-      key={`${activeTab}:${page}:${hasPaymobReturn ? 'return' : 'list'}`}
+      key={JSON.stringify([activeTab, page, paymobReturn])}
       page={page}
       activeTab={activeTab}
       restricted={restricted}

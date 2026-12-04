@@ -41,6 +41,39 @@ export class ListMessagesQueryDto {
   limit?: number;
 }
 
+export class ListConversationsQueryDto {
+  @ApiPropertyOptional({ maxLength: 100 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  q?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsISO8601()
+  cursorUpdatedAt?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  cursorId?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  conversationId?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  patientId?: string;
+
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  doctorProfileId?: string;
+}
+
 export class SendMessageDto {
   @ApiProperty({ pattern: '^[a-zA-Z0-9_-]{1,64}$' })
   @IsString()
@@ -61,6 +94,14 @@ export class SendMessageDto {
 }
 
 export class PresignAttachmentDto {
+  @ApiPropertyOptional({
+    format: 'uuid',
+    description: 'Stable ID for retries of the same upload',
+  })
+  @IsOptional()
+  @IsUUID('4')
+  clientUploadId?: string;
+
   @ApiProperty({ minLength: 1, maxLength: 200 })
   @IsString()
   @IsNotEmpty()

@@ -14,6 +14,9 @@ import { SharedRateLimitStorage } from '../src/redis/rate-limit.storage';
 import { configureSocketAdapter } from '../src/redis/socket.adapter';
 import { NotificationsService } from '../src/notifications/notifications.service';
 import { SmsService } from '../src/sms/sms.service';
+import { withBackgroundJobLease } from '../src/prisma/background-job-lease';
+import { CareSearchIndexer } from '../src/search/indexes/care-search.indexer';
+import { MeiliService } from '../src/search/meili/meili.service';
 import { AppointmentsService } from '../src/appointments/appointments.service';
 
 describe('Care API (e2e)', () => {
@@ -47,6 +50,99 @@ describe('Care API (e2e)', () => {
 
   afterAll(async () => {
     await app?.close();
+  });
+
+  it('allows another database client to take a released or expired job lease', async () => {
+    const first = app.get(PrismaService);
+    const second = new PrismaService();
+    const name = `lease-test-${randomUUID()}`;
+    const calls: string[] = [];
+    try {
+      await withBackgroundJobLease(first, name, 30, async () => {
+        await Promise.all([
+          second.$queryRaw`SELECT 1`,
+          withBackgroundJobLease(second, name, 30, () => {
+            calls.push('overlap');
+            return Promise.resolve();
+          }),
+        ]);
+      });
+      await withBackgroundJobLease(second, name, 30, () => {
+        calls.push('released');
+        return Promise.resolve();
+      });
+      await first.backgroundJobLease.create({
+        data: { name, owner: randomUUID(), expiresAt: new Date(0) },
+      });
+      await withBackgroundJobLease(second, name, 30, () => {
+        calls.push('expired');
+        return Promise.resolve();
+      });
+      expect(calls).toEqual(['released', 'expired']);
+    } finally {
+      await first.backgroundJobLease.deleteMany({ where: { name } });
+      await second.$disconnect();
+    }
+  });
+
+  it('repairs a doctor missed by the search index after the provider recovers', async () => {
+    const prisma = app.get(PrismaService);
+    const meili = app.get(MeiliService);
+    const indexer = new CareSearchIndexer(prisma, meili);
+    const marker = randomUUID();
+    const [existing, missed] = await Promise.all(
+      ['Existing', 'New'].map((name) =>
+        prisma.user.create({
+          data: { fullName: `${marker} ${name}`, role: 'DOCTOR' },
+        }),
+      ),
+    );
+    const specialty = await prisma.specialty.create({ data: { name: marker } });
+    const index = meili.getIndex();
+    const indexSpy = jest.spyOn(meili, 'getIndex').mockReturnValue(index);
+    const write = jest.spyOn(index, 'addDocuments');
+    const doctorIds: string[] = [];
+    try {
+      await indexer.initialize();
+      for (const user of [existing, missed]) {
+        const profile = await prisma.doctorProfile.create({
+          data: {
+            userId: user.id,
+            specialtyId: specialty.id,
+            hospitalName: 'Clinic',
+            workingHours: '09:00-17:00',
+            consultationFee: '100.00',
+          },
+        });
+        doctorIds.push(profile.id);
+      }
+      await indexer.upsertDoctorProfile(doctorIds[0]);
+      write.mockRejectedValueOnce(new Error('Search unavailable'));
+      await expect(indexer.upsertDoctorProfile(doctorIds[1])).rejects.toThrow(
+        'Search unavailable',
+      );
+      const before = await index.search<{ id: string }>(marker);
+      expect(before.hits.map((hit) => hit.id)).toContain(
+        `doctor_${doctorIds[0]}`,
+      );
+      expect(before.hits.map((hit) => hit.id)).not.toContain(
+        `doctor_${doctorIds[1]}`,
+      );
+
+      await indexer.reconcileDoctors();
+      const recovered = await index.search<{ id: string }>(marker);
+      expect(recovered.hits.map((hit) => hit.id)).toContain(
+        `doctor_${doctorIds[1]}`,
+      );
+    } finally {
+      write.mockRestore();
+      indexSpy.mockRestore();
+      for (const id of doctorIds) await indexer.deleteDoctorProfile(id);
+      await prisma.user.deleteMany({
+        where: { id: { in: [existing.id, missed.id] } },
+      });
+      await prisma.specialty.delete({ where: { id: specialty.id } });
+    }
   });
 
   it('serves the API and Swagger under the configured prefix', async () => {

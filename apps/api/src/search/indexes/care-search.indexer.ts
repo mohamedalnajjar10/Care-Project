@@ -9,6 +9,7 @@ export class CareSearchIndexer implements OnModuleInit {
   private readonly logger = new Logger(CareSearchIndexer.name);
   private ready = false;
   private initializing = false;
+  private doctorCursor: string | undefined;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -45,6 +46,40 @@ export class CareSearchIndexer implements OnModuleInit {
       );
     } finally {
       this.initializing = false;
+    }
+  }
+
+  @Cron(CronExpression.EVERY_MINUTE, { waitForCompletion: true })
+  async reconcileDoctors(): Promise<void> {
+    if (!this.ready) return;
+    try {
+      const doctors = await this.prisma.doctorProfile.findMany({
+        where: {
+          id: this.doctorCursor ? { gt: this.doctorCursor } : undefined,
+          user: { isActive: true },
+        },
+        orderBy: { id: 'asc' },
+        take: 100,
+        include: {
+          user: { select: { id: true, fullName: true } },
+          specialty: { select: { id: true, name: true } },
+        },
+      });
+      if (doctors.length) {
+        const task = await this.meili
+          .getIndex()
+          .addDocuments(
+            doctors.map((doctor) => CareSearchMapper.doctorToDocument(doctor)),
+          );
+        await this.meili.waitForTask(task.taskUid);
+      }
+      this.doctorCursor =
+        doctors.length === 100 ? doctors.at(-1)?.id : undefined;
+    } catch {
+      this.ready = false;
+      this.logger.warn(
+        'Doctor index reconciliation will retry its current batch.',
+      );
     }
   }
 

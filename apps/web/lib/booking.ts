@@ -25,6 +25,7 @@ export interface PaymobVerifyResult {
 }
 
 export interface PaymobReturnContext {
+  appointmentId?: string;
   transactionId?: string;
   orderId?: string;
   success?: 'true' | 'false';
@@ -153,6 +154,11 @@ export interface ChatMessage {
   body: string | null;
   createdAt: string;
   attachment: ChatAttachment | null;
+}
+
+export interface ConversationsPage {
+  data: ChatConversation[];
+  nextCursor: { updatedAt: string; id: string } | null;
 }
 
 export interface ChatConversation {

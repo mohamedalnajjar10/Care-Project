@@ -111,12 +111,23 @@ export function AppointmentList({
   const [reviewRating, setReviewRating] = useState('5');
   const [reviewComment, setReviewComment] = useState('');
   const [mutating, setMutating] = useState(false);
-  const [checkingPayment, setCheckingPayment] = useState(Boolean(paymobReturn));
+  const returnAppointmentId = paymobReturn?.appointmentId;
+  const returnTransactionId = paymobReturn?.transactionId;
+  const returnOrderId = paymobReturn?.orderId;
+  const hasPaymentReference = Boolean(returnAppointmentId || returnTransactionId || returnOrderId);
+  const verificationBody = JSON.stringify({
+    appointmentId: returnAppointmentId,
+    transactionId: returnTransactionId,
+    orderId: returnOrderId,
+  });
+  const [checkingPayment, setCheckingPayment] = useState(hasPaymentReference);
   const [banner, setBanner] = useState<StatusBanner | undefined>(
     paymobReturn
       ? {
           tone: 'info',
-          text: 'Verifying payment with Paymob…',
+          text: hasPaymentReference
+            ? 'Verifying payment with Paymob…'
+            : 'The payment return has no reference. Check the status on the relevant appointment below.',
         }
       : undefined,
   );
@@ -166,19 +177,14 @@ export function AppointmentList({
   );
 
   const recheckPaymobReturn = useCallback(async () => {
-    if (!paymobReturn || checkingPayment) return;
+    if (!hasPaymentReference || !paymobReturn || checkingPayment) return;
     setCheckingPayment(true);
     setBanner({ tone: 'info', text: 'Checking payment status with Paymob…' });
     try {
       const result = await bookingRequest<PaymobVerifyResult>('/verify-payment', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ...(paymobReturn.transactionId
-            ? { transactionId: paymobReturn.transactionId }
-            : {}),
-          ...(paymobReturn.orderId ? { orderId: paymobReturn.orderId } : {}),
-        }),
+        body: verificationBody,
       });
       const resolved = handleVerifiedResult(
         result,
@@ -201,10 +207,10 @@ export function AppointmentList({
     } finally {
       setCheckingPayment(false);
     }
-  }, [checkingPayment, handleVerifiedResult, paymobReturn, refresh]);
+  }, [checkingPayment, handleVerifiedResult, paymobReturn, refresh, hasPaymentReference, verificationBody]);
 
   useEffect(() => {
-    if (restricted || !paymobReturn) return;
+    if (restricted || !hasPaymentReference || !paymobReturn) return;
     const controller = new AbortController();
     let timer: number | undefined;
     let polls = 0;
@@ -216,14 +222,7 @@ export function AppointmentList({
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              ...(paymobReturn?.transactionId
-                ? { transactionId: paymobReturn.transactionId }
-                : {}),
-              ...(paymobReturn?.orderId
-                ? { orderId: paymobReturn.orderId }
-                : {}),
-            }),
+            body: verificationBody,
             signal: controller.signal,
           },
         );
@@ -270,7 +269,7 @@ export function AppointmentList({
       controller.abort();
       if (timer) window.clearTimeout(timer);
     };
-  }, [activeTab, handleVerifiedResult, page, paymobReturn, refresh, restricted]);
+  }, [activeTab, handleVerifiedResult, page, paymobReturn, refresh, restricted, hasPaymentReference, verificationBody]);
 
   useEffect(() => {
     if (restricted) return;

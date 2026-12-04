@@ -440,7 +440,9 @@ model Conversation {
 
   @@unique([patientId, doctorProfileId])
   @@index([patientId, lastMessageAt])
+  @@index([patientId, updatedAt, id], map: "Conversation_patient_activity_idx")
   @@index([doctorProfileId, lastMessageAt])
+  @@index([doctorProfileId, updatedAt, id], map: "Conversation_doctor_activity_idx")
 }
 
 model Message {
@@ -467,6 +469,7 @@ model MessageAttachment {
   uploader       User         @relation("UploadedAttachments", fields: [uploaderId], references: [id], onDelete: Cascade)
   messageId      String?      @unique
   message        Message?     @relation(fields: [messageId], references: [id], onDelete: SetNull)
+  clientUploadId String?      @db.VarChar(36)
   objectKey      String       @unique @db.VarChar(512)
   fileName       String       @db.VarChar(255)
   mimeType       String       @db.VarChar(128)
@@ -474,6 +477,8 @@ model MessageAttachment {
   uploadedAt     DateTime?
   createdAt      DateTime     @default(now())
 
+  @@unique([conversationId, uploaderId, clientUploadId], map: "MessageAttachment_upload_key")
+  @@index([messageId, createdAt], map: "MessageAttachment_cleanup_idx")
   @@index([conversationId, uploaderId])
 }
 
@@ -497,4 +502,10 @@ model CallSession {
   // A migration enforces one RINGING/ACTIVE row per appointment with a functional unique index.
   @@index([appointmentId, status])
   @@index([status, expiresAt])
+}
+
+model BackgroundJobLease {
+  name      String   @id @db.VarChar(64)
+  owner     String   @db.VarChar(36)
+  expiresAt DateTime
 }

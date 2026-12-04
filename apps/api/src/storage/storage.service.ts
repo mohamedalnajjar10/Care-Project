@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Injectable,
   ServiceUnavailableException,
@@ -184,7 +185,14 @@ export class StorageService {
     }
     const filePath = this.localSafePath(objectKey);
     await mkdir(dirname(filePath), { recursive: true });
-    await writeFile(filePath, payload);
+    try {
+      await writeFile(filePath, payload, { flag: 'wx' });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new ConflictException('The attachment was already uploaded.');
+      }
+      throw error;
+    }
   }
 
   async readLocalObject(objectKey: string): Promise<Buffer> {
@@ -293,16 +301,21 @@ export class StorageService {
   async deleteObject(objectKey: string): Promise<void> {
     if (this.provider() === 's3') {
       const url = this.presignS3('DELETE', objectKey, 60);
-      await fetch(url, {
+      const response = await fetch(url, {
         method: 'DELETE',
         redirect: 'error',
         signal: AbortSignal.timeout(5_000),
-      }).catch(() => undefined);
+      });
+      if (!response.ok && response.status !== 404) {
+        throw new Error('Attachment storage did not confirm deletion.');
+      }
       return;
     }
 
     const filePath = this.localSafePath(objectKey);
-    await unlink(filePath).catch(() => undefined);
+    await unlink(filePath).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'ENOENT') throw error;
+    });
   }
 
   private presignS3(

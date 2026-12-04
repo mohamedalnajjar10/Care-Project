@@ -14,21 +14,38 @@ import {
   Prisma,
 } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
+import { Cron } from '@nestjs/schedule';
+import { withBackgroundJobLease } from '../prisma/background-job-lease';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   MAX_ATTACHMENT_BYTES,
+  PRESIGN_TTL_SECONDS,
   StorageService,
   validateAttachmentMagicBytes,
 } from '../storage/storage.service';
 import { ChatBroker, type ConversationStatusEvent } from './chat.broker';
 import type {
+  ListConversationsQueryDto,
   ListMessagesQueryDto,
   PresignAttachmentDto,
   SendMessageDto,
 } from './dto/chat.dto';
 
 type Tx = Prisma.TransactionClient;
+const ATTACHMENT_RETRY_MS = 24 * 60 * 60_000;
+// The cleanup delay outlasts the last issued URL and in-flight uploads.
+const ATTACHMENT_CLEANUP_MS =
+  ATTACHMENT_RETRY_MS + 2 * PRESIGN_TTL_SECONDS * 1000;
+const uploadAttachmentSelect = {
+  id: true,
+  fileName: true,
+  mimeType: true,
+  sizeBytes: true,
+  objectKey: true,
+  uploadedAt: true,
+  createdAt: true,
+} satisfies Prisma.MessageAttachmentSelect;
 
 const CALL_EARLY_WINDOW_MS = 5 * 60_000;
 const CALL_DURATION_WINDOW_MS = 30 * 60_000;
@@ -385,15 +402,66 @@ export class ChatService {
     });
   }
 
-  async listConversations(userId: string) {
-    const rows = await this.prisma.conversation.findMany({
+  async listConversations(
+    userId: string,
+    query: ListConversationsQueryDto = {},
+  ) {
+    const limit = 50;
+    const term = query.q?.trim();
+    const cursor = query.cursorUpdatedAt
+      ? new Date(query.cursorUpdatedAt)
+      : undefined;
+    const criteria: Prisma.ConversationWhereInput[] = [
+      { OR: [{ patientId: userId }, { doctorProfile: { userId } }] },
+    ];
+    if (term) {
+      criteria.push({
+        OR: [
+          {
+            patientId: userId,
+            doctorProfile: {
+              OR: [
+                { user: { fullName: { contains: term } } },
+                { hospitalName: { contains: term } },
+              ],
+            },
+          },
+          {
+            doctorProfile: { userId },
+            OR: [
+              { patient: { fullName: { contains: term } } },
+              { doctorProfile: { specialty: { name: { contains: term } } } },
+            ],
+          },
+          { messages: { some: { body: { contains: term } } } },
+        ],
+      });
+    }
+    if (cursor && query.cursorId) {
+      criteria.push({
+        OR: [
+          { updatedAt: { lt: cursor } },
+          { updatedAt: cursor, id: { lt: query.cursorId } },
+        ],
+      });
+    } else if (cursor || query.cursorId) {
+      throw new BadRequestException(
+        'Both conversation cursor fields are required.',
+      );
+    }
+    const page = await this.prisma.conversation.findMany({
       where: {
-        OR: [{ patientId: userId }, { doctorProfile: { userId } }],
+        id: query.conversationId,
+        patientId: query.patientId,
+        doctorProfileId: query.doctorProfileId,
+        AND: criteria,
       },
       select: conversationSelect,
-      orderBy: [{ lastMessageAt: 'desc' }, { updatedAt: 'desc' }],
-      take: 50,
+      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+      take: limit + 1,
     });
+    const rows = page.slice(0, limit);
+    const last = rows.at(-1);
 
     const now = await this.dbNow();
     const activeByPair = new Map<string, ActiveAppointmentSummary[]>();
@@ -431,6 +499,10 @@ export class ChatService {
 
     const nowMs = now.getTime();
     return {
+      nextCursor:
+        page.length > limit && last
+          ? { updatedAt: last.updatedAt.toISOString(), id: last.id }
+          : null,
       data: rows.map(({ messages, ...rest }) => {
         const pairAppointments =
           activeByPair.get(`${rest.patientId}:${rest.doctorProfileId}`) ?? [];
@@ -508,26 +580,65 @@ export class ChatService {
       throw new BadRequestException('Invalid file name.');
     }
     const attachmentId = randomUUID();
-    const objectKey = `conversations/${conversationId}/${attachmentId}`;
-    const attachment = await this.prisma.messageAttachment.create({
-      data: {
-        id: attachmentId,
-        conversationId,
-        uploaderId: userId,
-        objectKey,
-        fileName: sanitizedName.slice(0, 200),
-        mimeType: dto.mimeType,
-        sizeBytes: dto.sizeBytes,
-      },
-      select: {
-        id: true,
-        fileName: true,
-        mimeType: true,
-        sizeBytes: true,
-        objectKey: true,
-      },
-    });
-    const presigned = this.storage.presignUpload(objectKey, dto.mimeType);
+    const { clientUploadId } = dto;
+    const data = {
+      id: attachmentId,
+      conversationId,
+      uploaderId: userId,
+      clientUploadId,
+      objectKey: `conversations/${conversationId}/${attachmentId}`,
+      fileName: sanitizedName.slice(0, 200),
+      mimeType: dto.mimeType,
+      sizeBytes: dto.sizeBytes,
+    };
+    const attachment = clientUploadId
+      ? await this.prisma.$transaction(async (tx) => {
+          await tx.$queryRaw`SELECT id FROM Conversation WHERE id = ${conversationId} FOR UPDATE`;
+          const existing = await tx.messageAttachment.findUnique({
+            where: {
+              conversationId_uploaderId_clientUploadId: {
+                conversationId,
+                uploaderId: userId,
+                clientUploadId,
+              },
+            },
+            select: uploadAttachmentSelect,
+          });
+          return (
+            existing ??
+            tx.messageAttachment.create({
+              data,
+              select: uploadAttachmentSelect,
+            })
+          );
+        })
+      : await this.prisma.messageAttachment.create({
+          data,
+          select: uploadAttachmentSelect,
+        });
+    if (
+      attachment.fileName !== data.fileName ||
+      attachment.mimeType !== data.mimeType ||
+      attachment.sizeBytes !== data.sizeBytes
+    ) {
+      throw new ConflictException(
+        'This upload ID belongs to different file metadata.',
+      );
+    }
+    if (
+      clientUploadId &&
+      attachment.createdAt.getTime() <=
+        (await this.dbNow()).getTime() - ATTACHMENT_RETRY_MS
+    ) {
+      throw new ConflictException({
+        code: 'ATTACHMENT_UPLOAD_EXPIRED',
+        message: 'This upload expired. Select the file again.',
+      });
+    }
+    const presigned = this.storage.presignUpload(
+      attachment.objectKey,
+      attachment.mimeType,
+    );
     return {
       attachment: {
         id: attachment.id,
@@ -535,6 +646,7 @@ export class ChatService {
         mimeType: attachment.mimeType,
         sizeBytes: attachment.sizeBytes,
       },
+      uploaded: Boolean(attachment.uploadedAt),
       uploadUrl: presigned.url,
       method: presigned.method,
       headers: presigned.headers,
@@ -561,6 +673,7 @@ export class ChatService {
         fileName: true,
         sizeBytes: true,
         uploadedAt: true,
+        createdAt: true,
       },
     });
     if (!attachment) throw new NotFoundException('Attachment not found.');
@@ -574,32 +687,32 @@ export class ChatService {
       };
     }
 
-    try {
-      await this.assertActiveConsultation(
-        conversation.patientId,
-        conversation.doctorProfileId,
-      );
-    } catch (error) {
-      await this.storage.deleteObject(attachment.objectKey).catch(() => {});
-      await this.prisma.messageAttachment.deleteMany({
-        where: { id: attachment.id, uploadedAt: null },
-      });
-      throw error;
-    }
+    await this.assertActiveConsultation(
+      conversation.patientId,
+      conversation.doctorProfileId,
+    );
 
+    if (
+      attachment.createdAt &&
+      attachment.createdAt.getTime() <=
+        (await this.dbNow()).getTime() - ATTACHMENT_RETRY_MS
+    ) {
+      throw new ConflictException({
+        code: 'ATTACHMENT_UPLOAD_EXPIRED',
+        message: 'This upload expired. Select the file again.',
+      });
+    }
     const inspected = await this.storage.inspectObject(attachment.objectKey);
     if (
+      inspected.sizeBytes !== attachment.sizeBytes ||
       inspected.sizeBytes <= 0 ||
       inspected.sizeBytes > MAX_ATTACHMENT_BYTES ||
       !validateAttachmentMagicBytes(attachment.mimeType, inspected.header)
     ) {
-      await this.storage.deleteObject(attachment.objectKey);
-      await this.prisma.messageAttachment.deleteMany({
-        where: { id: attachment.id, uploadedAt: null },
+      throw new BadRequestException({
+        code: 'ATTACHMENT_UPLOAD_INVALID',
+        message: 'Uploaded file does not match allowed format or size limits.',
       });
-      throw new BadRequestException(
-        'Uploaded file does not match allowed format or size limits.',
-      );
     }
 
     return this.prisma.messageAttachment.update({
@@ -618,6 +731,40 @@ export class ChatService {
     });
   }
 
+  @Cron('50 */5 * * * *', { waitForCompletion: true })
+  async cleanupAbandonedAttachments() {
+    await withBackgroundJobLease(
+      this.prisma,
+      'cleanup-chat-attachments',
+      600,
+      async () => {
+        const cutoff = new Date(
+          (await this.dbNow()).getTime() - ATTACHMENT_CLEANUP_MS,
+        );
+        const abandoned = await this.prisma.messageAttachment.findMany({
+          where: { messageId: null, createdAt: { lte: cutoff } },
+          select: { id: true, objectKey: true },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+          take: 50,
+        });
+        for (const attachment of abandoned) {
+          try {
+            await this.storage.deleteObject(attachment.objectKey);
+            await this.prisma.messageAttachment.deleteMany({
+              where: {
+                id: attachment.id,
+                messageId: null,
+                createdAt: { lte: cutoff },
+              },
+            });
+          } catch {
+            this.logger.warn('Abandoned chat attachment cleanup will retry.');
+          }
+        }
+      },
+    );
+  }
+
   async getAttachmentDownloadUrl(
     userId: string,
     conversationId: string,
@@ -629,6 +776,7 @@ export class ChatService {
         id: attachmentId,
         conversationId,
         uploadedAt: { not: null },
+        OR: [{ messageId: { not: null } }, { uploaderId: userId }],
       },
       select: {
         id: true,
@@ -712,9 +860,11 @@ export class ChatService {
             select: { id: true },
           });
           if (!validAttachment) {
-            throw new BadRequestException(
-              'Attachment must be uploaded and confirmed before sending.',
-            );
+            throw new BadRequestException({
+              code: 'ATTACHMENT_UPLOAD_UNAVAILABLE',
+              message:
+                'Attachment must be uploaded and confirmed before sending.',
+            });
           }
         }
 
@@ -730,12 +880,16 @@ export class ChatService {
         });
 
         if (dto.attachmentId) {
+          const oldestUpload = new Date(
+            (await this.dbNow(tx)).getTime() - ATTACHMENT_RETRY_MS,
+          );
           const linked = await tx.messageAttachment.updateMany({
             where: {
               id: dto.attachmentId,
               conversationId,
               uploaderId: userId,
               messageId: null,
+              createdAt: { gt: oldestUpload },
             },
             data: { messageId: created.id },
           });

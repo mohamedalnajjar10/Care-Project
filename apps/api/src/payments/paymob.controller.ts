@@ -62,7 +62,7 @@ export class PaymobController {
   @ApiBearerAuth()
   @ApiOperation({
     summary:
-      'Verify and reconcile a Paymob payment directly with the gateway for the signed-in patient',
+      'Verify and reconcile the signed-in patient’s payment by appointment, order, or transaction reference. Returns not_found when no reference is provided.',
   })
   @ApiOkResponse({ type: PaymobVerifyResponseDto })
   verify(@CurrentUser() user: { id: string }, @Body() input: PaymobVerifyDto) {

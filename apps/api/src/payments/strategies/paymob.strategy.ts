@@ -194,6 +194,7 @@ export class PaymobStrategy {
 
   async createCheckout(input: {
     paymentId: string;
+    appointmentId: string;
     amount: number;
     expiresIn: number;
     fullName: string;
@@ -201,6 +202,8 @@ export class PaymobStrategy {
     mobile: string;
   }): Promise<{ orderId: string; checkoutUrl: string }> {
     const settings = this.assertConfigured();
+    const redirect = new URL('/appointments', settings.frontend);
+    redirect.searchParams.set('appointmentId', input.appointmentId);
     const [firstName, ...lastNames] = input.fullName.trim().split(/\s+/);
     const data = object(
       await this.request('/v1/intention/', {
@@ -216,7 +219,7 @@ export class PaymobStrategy {
           special_reference: input.paymentId,
           expiration: input.expiresIn,
           notification_url: settings.callback.href,
-          redirection_url: new URL('/appointments', settings.frontend).href,
+          redirection_url: redirect.href,
           billing_data: {
             first_name: firstName,
             last_name: lastNames.join(' ') || firstName,

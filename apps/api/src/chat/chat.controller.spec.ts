@@ -36,7 +36,9 @@ describe('ChatController', () => {
     mockChat.sendMessage.mockResolvedValue({ id: 'm1' });
     mockChat.presignAttachment.mockResolvedValue({ uploadUrl: 'https://put' });
 
-    await expect(controller.listConversations({ id: 'u1' })).resolves.toEqual({
+    await expect(
+      controller.listConversations({ id: 'u1' }, {}),
+    ).resolves.toEqual({
       data: [],
     });
     await expect(

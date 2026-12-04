@@ -15,7 +15,12 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import type { RawBodyRequest } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import type { Request, Response } from 'express';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Public } from '../common/decorators/public.decorator';
@@ -26,6 +31,7 @@ import {
 } from '../storage/storage.service';
 import { ChatService } from './chat.service';
 import {
+  ListConversationsQueryDto,
   ListMessagesQueryDto,
   LocalStorageQueryDto,
   PresignAttachmentDto,
@@ -67,11 +73,18 @@ export class ChatController {
   ) {}
 
   @Get('conversations')
+  @ApiOkResponse({
+    description:
+      'Returns conversation data and nextCursor with updatedAt and id, or null on the final page.',
+  })
   @ApiOperation({
     summary: 'List patient-doctor conversations for current user',
   })
-  listConversations(@CurrentUser() user: Actor) {
-    return this.chat.listConversations(user.id);
+  listConversations(
+    @CurrentUser() user: Actor,
+    @Query() query: ListConversationsQueryDto,
+  ) {
+    return this.chat.listConversations(user.id, query);
   }
 
   @Get('conversations/:id/messages')

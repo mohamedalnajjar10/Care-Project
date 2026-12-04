@@ -177,6 +177,7 @@ describe('PaymobStrategy', () => {
     await expect(
       staging.createCheckout({
         paymentId: 'staging-payment',
+        appointmentId: 'booking-fixture',
         amount: 100,
         expiresIn: 600,
         fullName: 'Test Patient',
@@ -205,6 +206,7 @@ describe('PaymobStrategy', () => {
     );
     const result = await strategy.createCheckout({
       paymentId: 'payment-id',
+      appointmentId: 'booking-fixture',
       amount: 12550,
       expiresIn: 600,
       fullName: 'Test Patient',
@@ -225,6 +227,10 @@ describe('PaymobStrategy', () => {
       amount: 12550,
       currency: 'EGP',
       special_reference: 'payment-id',
+      redirection_url: new URL(
+        '/appointments?appointmentId=booking-fixture',
+        config.FRONTEND_URL,
+      ).href,
     });
   });
 
@@ -235,6 +241,7 @@ describe('PaymobStrategy', () => {
     await expect(
       strategy.createCheckout({
         paymentId: 'payment-id',
+        appointmentId: 'booking-fixture',
         amount: 12550,
         expiresIn: 600,
         fullName: 'Test Patient',
@@ -252,6 +259,7 @@ describe('PaymobStrategy', () => {
       await expect(
         strategy.createCheckout({
           paymentId: 'payment-id',
+          appointmentId: 'booking-fixture',
           amount: 12550,
           expiresIn: 600,
           fullName: 'Test Patient',

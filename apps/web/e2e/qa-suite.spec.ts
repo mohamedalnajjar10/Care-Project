@@ -909,7 +909,7 @@ test.describe.serial('Cure Full-Project QA & Video Suite', () => {
       });
       expect(hook1.ok).toBe(true);
 
-      await page.goto(`${webBase}/appointments?success=true`);
+      await page.goto(`${webBase}/appointments?appointmentId=${farAppt.id}&success=true`);
       await expect(page.getByText('Confirmed').first()).toBeVisible();
       await expect(page.getByText('Paid (150.00 EGP)').first()).toBeVisible();
 

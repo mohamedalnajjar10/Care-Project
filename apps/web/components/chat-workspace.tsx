@@ -18,7 +18,6 @@ import {
   useCallback,
   useEffect,
   useId,
-  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -34,9 +33,10 @@ import {
   type ChatConversation,
   type ChatMessage,
   type ConversationStatusUpdate,
+  type ConversationsPage,
   type MessagesPage,
 } from '../lib/booking';
-import { errorMessage, protectedRequest } from '../lib/client-api';
+import { errorMessage, protectedRequest, RequestError } from '../lib/client-api';
 import { connectNamespaceSocket } from '../lib/realtime';
 
 const ALLOWED_TYPES = new Set([
@@ -47,6 +47,31 @@ const ALLOWED_TYPES = new Set([
 ]);
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_BYTES = 10 * 1024 * 1024;
+const ATTACHMENT_RETRY_MS = 24 * 60 * 60_000;
+
+interface AttachmentAttempt {
+  id: string;
+  attachmentId?: string;
+  startedAt: number;
+}
+
+function saveAttachmentAttempt(key: string, attempt?: AttachmentAttempt) {
+  try {
+    if (attempt) sessionStorage.setItem(key, JSON.stringify(attempt));
+    else sessionStorage.removeItem(key);
+  } catch {
+    // The in-memory attempt is still available if storage is disabled.
+  }
+}
+
+function loadAttachmentAttempt(key: string): AttachmentAttempt | undefined {
+  try {
+    const saved = sessionStorage.getItem(key);
+    return saved ? JSON.parse(saved) as AttachmentAttempt : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function newClientMessageId(): string {
   return `msg_${crypto.randomUUID().replace(/-/g, '')}`;
@@ -252,23 +277,37 @@ export function ChatWorkspace({
 }) {
   const [viewerId, setViewerId] = useState(currentUserId ?? '');
   const [conversations, setConversations] = useState<ChatConversation[]>();
-  const [activeId, setActiveId] = useState<string>('');
+  const [selected, setSelected] = useState<ChatConversation>();
+  const [pagination, setPagination] = useState<{
+    query: string;
+    cursor: ConversationsPage['nextCursor'];
+  }>();
+  const [loadingMore, setLoadingMore] = useState(false);
+  const moreRequest = useRef<AbortController | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
   const searchId = useId();
+  const term = searchQuery.trim();
+
+  useEffect(() => () => moreRequest.current?.abort(), []);
 
   const handleMessage = useCallback((message: ChatMessage) => {
     setConversations((prev) =>
       updateConversationPreview(prev, message.conversationId, message),
     );
+    setSelected((prev) =>
+      prev && updateConversationPreview([prev], message.conversationId, message)?.[0],
+    );
   }, []);
 
   const handleStatusUpdate = useCallback((update: ConversationStatusUpdate) => {
     setConversations((prev) => applyConversationStatus(prev, update));
+    setSelected((prev) => prev && applyConversationStatus([prev], update)?.[0]);
   }, []);
 
   const reloadConversations = useCallback(() => {
+    moreRequest.current?.abort();
     setAttempt((v) => v + 1);
   }, []);
 
@@ -284,58 +323,98 @@ export function ChatWorkspace({
           if (me?.id && !controller.signal.aborted) setViewerId(me.id);
         }
 
-        const list = await protectedRequest<{ data: ChatConversation[] }>(
-          '/api/chat/conversations',
+        const query = new URLSearchParams(term ? { q: term } : {});
+        const list = await protectedRequest<ConversationsPage>(
+          term ? `/api/chat/conversations?${query}` : '/api/chat/conversations',
           { signal: controller.signal },
         );
         if (controller.signal.aborted) return;
         setConversations(list.data);
+        setPagination({ query: term, cursor: list.nextCursor });
 
-        const preferred =
+        const preferredFilters = initialConversationId
+          ? { conversationId: initialConversationId }
+          : initialPatientId ? { patientId: initialPatientId }
+          : initialDoctorProfileId ? { doctorProfileId: initialDoctorProfileId }
+          : null;
+        let preferred =
           list.data.find((c) => c.id === initialConversationId) ??
           list.data.find((c) => c.patientId === initialPatientId) ??
-          list.data.find((c) => c.doctorProfileId === initialDoctorProfileId) ??
-          list.data[0];
-        if (preferred) {
-          setActiveId((prev) => prev || preferred.id);
+          list.data.find((c) => c.doctorProfileId === initialDoctorProfileId);
+        if (!term && !preferred && preferredFilters) {
+          const filters = new URLSearchParams();
+          for (const [key, value] of Object.entries(preferredFilters)) {
+            if (value) filters.set(key, value);
+          }
+          const result = await protectedRequest<ConversationsPage>(
+            `/api/chat/conversations?${filters}`,
+            { signal: controller.signal },
+          );
+          preferred = result.data[0];
+        }
+        if (!controller.signal.aborted) {
+          setSelected((current) =>
+            list.data.find((conversation) => conversation.id === current?.id)
+            ?? current ?? (!term ? preferred ?? list.data[0] : undefined),
+          );
         }
       } catch (problem) {
         if (!controller.signal.aborted) setError(errorMessage(problem));
       }
     }
 
-    void bootstrap();
-    return () => controller.abort();
+    const timer = window.setTimeout(() => void bootstrap(), term ? 250 : 0);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
   }, [
     attempt,
     currentUserId,
     initialConversationId,
     initialDoctorProfileId,
     initialPatientId,
+    term,
   ]);
 
-  const filteredConversations = useMemo(() => {
-    if (!conversations) return [];
-    const term = searchQuery.trim().toLowerCase();
-    if (!term) return conversations;
-    return conversations.filter((conv) => {
-      const isPatient = viewerId === conv.patientId;
-      const counterpart = isPatient
-        ? conv.doctorProfile.user.fullName
-        : conv.patient.fullName;
-      const subtitle = isPatient
-        ? conv.doctorProfile.hospitalName
-        : conv.doctorProfile.specialty?.name || '';
-      const preview = conv.lastMessage?.body ?? '';
-      return (
-        counterpart.toLowerCase().includes(term) ||
-        subtitle.toLowerCase().includes(term) ||
-        preview.toLowerCase().includes(term)
+  async function loadMoreConversations() {
+    const cursor = pagination?.cursor;
+    if (!cursor || pagination.query !== term || moreRequest.current) return;
+    const controller = new AbortController();
+    moreRequest.current = controller;
+    setLoadingMore(true);
+    setError('');
+    try {
+      const query = new URLSearchParams({
+        q: term,
+        cursorUpdatedAt: cursor.updatedAt,
+        cursorId: cursor.id,
+      });
+      const page = await protectedRequest<ConversationsPage>(
+        `/api/chat/conversations?${query}`,
+        { signal: controller.signal },
       );
-    });
-  }, [conversations, searchQuery, viewerId]);
+      if (controller.signal.aborted) return;
+      setConversations((current = []) => {
+        const entries = new Map(current.map((item) => [item.id, item]));
+        for (const item of page.data) {
+          if (!entries.has(item.id)) entries.set(item.id, item);
+        }
+        return [...entries.values()];
+      });
+      setPagination({ query: term, cursor: page.nextCursor });
+    } catch (problem) {
+      if (!controller.signal.aborted) setError(errorMessage(problem));
+    } finally {
+      if (moreRequest.current === controller) {
+        moreRequest.current = null;
+        setLoadingMore(false);
+      }
+    }
+  }
 
-  const activeConversation = conversations?.find((c) => c.id === activeId);
+  const activeConversation = selected;
+  const filteredConversations = pagination?.query === term ? conversations ?? [] : [];
 
   return (
     <main id="main" className="shell directory chat-page-shell">
@@ -362,7 +441,7 @@ export function ChatWorkspace({
         ) : (
           <p role="status">Loading conversations…</p>
         )
-      ) : !conversations.length ? (
+      ) : !conversations.length && pagination?.query === '' && !term ? (
         <div className="state-panel">
           <h2>No conversations yet</h2>
           <p>
@@ -387,7 +466,12 @@ export function ChatWorkspace({
                   id={searchId}
                   type="search"
                   value={searchQuery}
-                  onChange={(event) => setSearchQuery(event.target.value)}
+                  maxLength={100}
+                  onChange={(event) => {
+                    moreRequest.current?.abort();
+                    setError('');
+                    setSearchQuery(event.target.value);
+                  }}
                   placeholder="Search conversations…"
                 />
               </div>
@@ -414,11 +498,11 @@ export function ChatWorkspace({
                       <button
                         type="button"
                         className={`conversation-button ${
-                          conv.id === activeId ? 'active' : ''
+                          conv.id === activeConversation?.id ? 'active' : ''
                         }`}
                         onClick={() => {
                           setError('');
-                          setActiveId(conv.id);
+                          setSelected(conv);
                         }}
                       >
                         <ChatAvatar
@@ -451,10 +535,22 @@ export function ChatWorkspace({
                 })
               ) : (
                 <li className="chat-sidebar-empty">
-                  No conversations match “{searchQuery}”.
+                  {pagination?.query !== term
+                    ? <span role="status">Searching conversations…</span>
+                    : <>No conversations match “{searchQuery}”.</>}
                 </li>
               )}
             </ul>
+            {pagination?.query === term && pagination.cursor && (
+              <button
+                type="button"
+                className="button secondary"
+                disabled={loadingMore}
+                onClick={() => void loadMoreConversations()}
+              >
+                {loadingMore ? 'Loading conversations…' : 'Load more conversations'}
+              </button>
+            )}
           </aside>
 
           <section className="chat-main" aria-label="Chat thread">
@@ -527,6 +623,9 @@ function ChatThread({
   const [statusNotice, setStatusNotice] = useState('');
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [retryFile, setRetryFile] = useState<File>();
+  const attachmentAttempts = useRef(new Map<string, AttachmentAttempt>());
+  const uploadInProgress = useRef(false);
   const [endingConsultation, setEndingConsultation] = useState(false);
   const [confirmingEnd, setConfirmingEnd] = useState(false);
   const [failedImages, setFailedImages] = useState<Set<string>>(
@@ -721,7 +820,11 @@ function ChatThread({
   async function handleFileSelect(event: ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = '';
-    if (!file || !activeId || uploading || !canSend) return;
+    if (file) await sendAttachment(file);
+  }
+
+  async function sendAttachment(file: File) {
+    if (!activeId || uploadInProgress.current || !canSend) return;
 
     if (!ALLOWED_TYPES.has(file.type)) {
       setError('Only JPEG, PNG, WebP images and PDF documents are supported.');
@@ -732,38 +835,65 @@ function ChatThread({
       return;
     }
 
+    uploadInProgress.current = true;
     setUploading(true);
+    setRetryFile(file);
     setError('');
     shouldScrollBottomRef.current = true;
+    let attemptKey: string | undefined;
+
     try {
-      const presigned = await protectedRequest<{
-        attachment: { id: string };
-        uploadUrl: string;
-        method: string;
-        headers: Record<string, string>;
-      }>(`/api/chat/conversations/${activeId}/attachments/presign`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: file.name,
-          mimeType: file.type,
-          sizeBytes: file.size,
-        }),
-      });
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      const fingerprint = Array.from(new Uint8Array(digest), (byte) =>
+        byte.toString(16).padStart(2, '0'),
+      ).join('');
+      attemptKey = JSON.stringify(['cure-upload', viewerId, activeId, file.name, file.type, fingerprint]);
+      const previous = attachmentAttempts.current.get(attemptKey)
+        ?? loadAttachmentAttempt(attemptKey);
+      const now = Date.now();
+      const attempt = previous && now - previous.startedAt < ATTACHMENT_RETRY_MS
+        ? previous
+        : { id: crypto.randomUUID(), startedAt: now };
+      attachmentAttempts.current.set(attemptKey, attempt);
+      saveAttachmentAttempt(attemptKey, attempt);
 
-      const uploadResponse = await fetch(presigned.uploadUrl, {
-        method: presigned.method || 'PUT',
-        headers: presigned.headers,
-        body: file,
-      });
-      if (!uploadResponse.ok) {
-        throw new Error('Could not upload the file to private storage.');
+      if (!attempt.attachmentId) {
+        const presigned = await protectedRequest<{
+          attachment: { id: string };
+          uploaded: boolean;
+          uploadUrl: string;
+          method: string;
+          headers: Record<string, string>;
+        }>(`/api/chat/conversations/${activeId}/attachments/presign`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clientUploadId: attempt.id,
+            fileName: file.name,
+            mimeType: file.type,
+            sizeBytes: file.size,
+          }),
+        });
+
+        if (!presigned.uploaded) {
+          const upload = await fetch(presigned.uploadUrl, {
+            method: presigned.method,
+            headers: presigned.headers,
+            body: file,
+          });
+          // The first PUT may have reached storage before its response was lost.
+          if (!upload.ok && upload.status !== 409 && upload.status !== 412) {
+            throw new RequestError(upload.status, 'Could not upload the file to private storage.');
+          }
+          await protectedRequest(
+            `/api/chat/conversations/${activeId}/attachments/${presigned.attachment.id}/confirm`,
+            { method: 'POST' },
+          );
+        }
+
+        attempt.attachmentId = presigned.attachment.id;
+        saveAttachmentAttempt(attemptKey, attempt);
       }
-
-      await protectedRequest(
-        `/api/chat/conversations/${activeId}/attachments/${presigned.attachment.id}/confirm`,
-        { method: 'POST' },
-      );
 
       const sent = await protectedRequest<ChatMessage>(
         `/api/chat/conversations/${activeId}/messages`,
@@ -771,17 +901,25 @@ function ChatThread({
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            clientMessageId: newClientMessageId(),
-            attachmentId: presigned.attachment.id,
+            clientMessageId: attempt.id,
+            attachmentId: attempt.attachmentId,
           }),
         },
       );
+      saveAttachmentAttempt(attemptKey);
+      attachmentAttempts.current.delete(attemptKey);
+      setRetryFile(undefined);
       setMessages((prev) => mergeMessages(prev, [sent], 'append'));
       onMessage(sent);
     } catch (problem) {
+      if (attemptKey && problem instanceof RequestError && ['ATTACHMENT_UPLOAD_EXPIRED', 'ATTACHMENT_UPLOAD_INVALID', 'ATTACHMENT_UPLOAD_UNAVAILABLE'].includes(problem.code ?? '')) {
+        saveAttachmentAttempt(attemptKey);
+        attachmentAttempts.current.delete(attemptKey);
+      }
       setError(errorMessage(problem));
       onReloadConversations();
     } finally {
+      uploadInProgress.current = false;
       setUploading(false);
     }
   }
@@ -1071,6 +1209,11 @@ function ChatThread({
         )}
       </div>
 
+      {canSend && retryFile && !uploading && (
+          <button type="button" className="button secondary" onClick={() => void sendAttachment(retryFile)}>
+            Retry attachment
+          </button>
+      )}
       {canSend ? (
         <form onSubmit={sendText} className="chat-composer">
           <label

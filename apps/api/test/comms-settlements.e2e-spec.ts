@@ -9,6 +9,8 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
+import { ChatService } from '../src/chat/chat.service';
+import { StorageService } from '../src/storage/storage.service';
 import { CallsService } from '../src/calls/calls.service';
 import { PaymobStrategy } from '../src/payments/strategies/paymob.strategy';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -342,17 +344,29 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
       doctorSocket.disconnect();
 
       // Private Attachment: presign -> upload -> confirm -> attach -> download-url
-      const presignRes = await server
-        .post(
-          `${prefix}/chat/conversations/${conversationId}/attachments/presign`,
-        )
-        .set('Authorization', bearer(setup.patient.id))
-        .send({
-          fileName: 'blood-test.png',
-          mimeType: 'image/png',
-          sizeBytes: 12,
-        })
-        .expect(201);
+      const clientUploadId = randomUUID();
+      const presignUpload = (uploadId: string) =>
+        server
+          .post(
+            `${prefix}/chat/conversations/${conversationId}/attachments/presign`,
+          )
+          .set('Authorization', bearer(setup.patient.id))
+          .send({
+            clientUploadId: uploadId,
+            fileName: 'blood-test.png',
+            mimeType: 'image/png',
+            sizeBytes: 12,
+          })
+          .expect(201);
+      const presignRes = await presignUpload(clientUploadId);
+      await presignUpload(clientUploadId).expect(({ body }) =>
+        expect(body).toMatchObject({
+          attachment: {
+            id: (presignRes.body as { attachment: { id: string } }).attachment
+              .id,
+          },
+        }),
+      );
       const presign = presignRes.body as {
         attachment: { id: string };
         uploadUrl: string;
@@ -361,25 +375,66 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
       const pngBytes = Buffer.from([
         0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x00,
       ]);
+      const confirmPath = `${prefix}/chat/conversations/${conversationId}/attachments/${presign.attachment.id}/confirm`;
+      await server
+        .post(confirmPath)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(400);
       await server
         .put(`${uploadUrl.pathname}${uploadUrl.search}`)
         .set('Content-Type', 'image/png')
         .send(pngBytes)
         .expect(200);
+      await server.post(confirmPath).expect(401);
+      await server
+        .put(`${uploadUrl.pathname}${uploadUrl.search}`)
+        .set('Content-Type', 'image/png')
+        .send(pngBytes)
+        .expect(409);
       await server
         .post(
           `${prefix}/chat/conversations/${conversationId}/attachments/${presign.attachment.id}/confirm`,
         )
         .set('Authorization', bearer(setup.patient.id))
         .expect(200);
+      const sendAttachment = () =>
+        server
+          .post(`${prefix}/chat/conversations/${conversationId}/messages`)
+          .set('Authorization', bearer(setup.patient.id))
+          .send({
+            attachmentId: presign.attachment.id,
+            clientMessageId: clientUploadId,
+          })
+          .expect(201);
+      const sentAttachment = await sendAttachment();
+      await sendAttachment().expect(({ body }) =>
+        expect(body).toEqual(sentAttachment.body as unknown),
+      );
+      expect(
+        await prisma.message.count({
+          where: { conversationId, clientMessageId: clientUploadId },
+        }),
+      ).toBe(1);
+
+      const abandoned = (await presignUpload(randomUUID()))
+        .body as typeof presign;
+      const abandonedUrl = new URL(abandoned.uploadUrl);
       await server
-        .post(`${prefix}/chat/conversations/${conversationId}/messages`)
-        .set('Authorization', bearer(setup.patient.id))
-        .send({
-          clientMessageId: randomUUID(),
-          attachmentId: presign.attachment.id,
-        })
-        .expect(201);
+        .put(`${abandonedUrl.pathname}${abandonedUrl.search}`)
+        .set('Content-Type', 'image/png')
+        .send(pngBytes)
+        .expect(200);
+      const orphan = await prisma.messageAttachment.update({
+        where: { id: abandoned.attachment.id },
+        data: { createdAt: new Date(0) },
+      });
+      await app.get(ChatService).cleanupAbandonedAttachments();
+      expect(
+        await prisma.messageAttachment.findUnique({ where: { id: orphan.id } }),
+      ).toBeNull();
+      await expect(
+        app.get(StorageService).readLocalObject(orphan.objectKey),
+      ).rejects.toHaveProperty('code', 'ENOENT');
       await server
         .get(
           `${prefix}/chat/conversations/${conversationId}/attachments/${presign.attachment.id}/download-url`,
@@ -715,6 +770,70 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
         },
       });
       await prisma.specialty.delete({ where: { id: setup.specialty.id } });
+    }
+  });
+
+  it('pages older conversations and finds them by participant without including other users', async () => {
+    const marker = randomUUID();
+    const doctor = await prisma.user.create({
+      data: { fullName: 'Pagination Doctor', role: UserRole.DOCTOR },
+    });
+    const specialty = await prisma.specialty.create({ data: { name: marker } });
+    const patients = Array.from({ length: 51 }, (_, i) => ({
+      id: randomUUID(),
+      fullName: `${marker} Patient ${i === 0 ? 'Oldest' : i}`,
+      role: UserRole.PATIENT,
+    }));
+    try {
+      const profile = await prisma.doctorProfile.create({
+        data: {
+          userId: doctor.id,
+          specialtyId: specialty.id,
+          workingHours: '09:00-17:00',
+          hospitalName: 'Pagination Clinic',
+          consultationFee: '100.00',
+        },
+      });
+      await prisma.user.createMany({ data: patients });
+      const records = patients.map((patient, index) => ({
+        id: randomUUID(),
+        patientId: patient.id,
+        doctorProfileId: profile.id,
+        updatedAt: new Date(Date.UTC(2025, 0, 1) + index * 1000),
+      }));
+      await prisma.conversation.createMany({ data: records });
+      const server = request(app.getHttpServer());
+      const list = (actor: string) =>
+        server
+          .get(`${prefix}/chat/conversations`)
+          .set('Authorization', bearer(actor))
+          .expect(200);
+      const { data, nextCursor } = (await list(doctor.id)).body as {
+        data: { id: string }[];
+        nextCursor: { updatedAt: string; id: string };
+      };
+      expect(data).toHaveLength(50);
+      expect(data.some((item) => item.id === records[0].id)).toBe(false);
+      const next = (
+        await list(doctor.id).query({
+          cursorUpdatedAt: nextCursor.updatedAt,
+          cursorId: nextCursor.id,
+        })
+      ).body as { data: { id: string }[] };
+      expect(next.data.map((item) => item.id)).toEqual([records[0].id]);
+      await list(doctor.id)
+        .query({ q: `${marker} Patient Oldest` })
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ data: [{ id: records[0].id }] }),
+        );
+      await list(patients[1].id)
+        .query({ q: `${marker} Patient Oldest` })
+        .expect({ data: [], nextCursor: null });
+    } finally {
+      await prisma.user.deleteMany({
+        where: { id: { in: [doctor.id, ...patients.map(({ id }) => id)] } },
+      });
+      await prisma.specialty.delete({ where: { id: specialty.id } });
     }
   });
 });

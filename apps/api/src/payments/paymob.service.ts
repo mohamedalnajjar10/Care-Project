@@ -12,6 +12,7 @@ import {
   PaymentStatus,
   Prisma,
 } from '@prisma/client';
+import { withBackgroundJobLease } from '../prisma/background-job-lease';
 import { PrismaService } from '../prisma/prisma.service';
 import { AppointmentsService } from '../appointments/appointments.service';
 import { SettlementsService } from '../settlements/settlements.service';
@@ -149,6 +150,7 @@ export class PaymobService {
     try {
       const checkout = await this.paymob.createCheckout({
         paymentId: payment.id,
+        appointmentId,
         amount: minorUnits(payment.amount),
         expiresIn,
         fullName: patient.fullName,
@@ -254,15 +256,6 @@ export class PaymobService {
         },
         select: verifyPaymentSelect,
       });
-    } else if (input.orderId) {
-      payment = await this.prisma.payment.findFirst({
-        where: {
-          paymobOrderId: input.orderId,
-          paymentMethod: PaymentMethod.PAYMOB,
-          appointment: { patientId },
-        },
-        select: verifyPaymentSelect,
-      });
     } else if (input.transactionId) {
       payment = await this.prisma.payment.findFirst({
         where: {
@@ -292,31 +285,27 @@ export class PaymobService {
           select: verifyPaymentSelect,
         });
       }
-    } else {
+    } else if (input.orderId) {
       payment = await this.prisma.payment.findFirst({
         where: {
+          paymobOrderId: input.orderId,
           paymentMethod: PaymentMethod.PAYMOB,
-          status: PaymentStatus.PROCESSING,
           appointment: { patientId },
         },
-        orderBy: [{ updatedAt: 'desc' }, { createdAt: 'desc' }],
         select: verifyPaymentSelect,
       });
-      if (!payment) {
-        payment = await this.prisma.payment.findFirst({
-          where: {
-            paymentMethod: PaymentMethod.PAYMOB,
-            status: PaymentStatus.COMPLETED,
-            completedAt: { gte: new Date(Date.now() - 10 * 60_000) },
-            appointment: { patientId },
-          },
-          orderBy: [{ completedAt: 'desc' }],
-          select: verifyPaymentSelect,
-        });
-      }
     }
 
     if (!payment) return { status: 'not_found' };
+    const knownOrderId = payment.paymobOrderId ?? prefetchedTx?.orderId;
+    if (
+      (input.orderId && knownOrderId && knownOrderId !== input.orderId) ||
+      (input.transactionId &&
+        payment.transactionId &&
+        payment.transactionId !== input.transactionId)
+    ) {
+      return { status: 'not_found' };
+    }
     if (payment.status === PaymentStatus.COMPLETED) {
       return { status: 'confirmed', appointmentId: payment.appointmentId };
     }
@@ -358,6 +347,8 @@ export class PaymobService {
       : tx.merchantOrderId === payment.id;
     if (
       tx.integrationId !== integrationId ||
+      (input.orderId && tx.orderId !== input.orderId) ||
+      (input.transactionId && tx.id !== input.transactionId) ||
       !matchesOrder ||
       tx.currency !== payment.currency ||
       tx.amount !== minorUnits(payment.amount)
@@ -453,16 +444,14 @@ export class PaymobService {
   @Cron('20 * * * * *', { waitForCompletion: true })
   async reconcilePendingPayments() {
     if (!this.paymob.isConfigured()) return;
-    const [{ acquired }] = await this.prisma.$queryRaw<
-      { acquired: bigint | number | null }[]
-    >`SELECT GET_LOCK(CONCAT(DATABASE(), ':cure-reconcile-paymob-payments'), 0) AS acquired`;
-    if (Number(acquired) !== 1) return;
-    try {
-      await this.runReconcileBatch();
-    } finally {
-      await this.prisma
-        .$queryRaw`SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':cure-reconcile-paymob-payments'))`;
-    }
+    await withBackgroundJobLease(
+      this.prisma,
+      'reconcile-paymob-payments',
+      900,
+      async () => {
+        await this.runReconcileBatch();
+      },
+    );
   }
 
   async runReconcileBatch() {
