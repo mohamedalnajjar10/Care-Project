@@ -1042,8 +1042,8 @@ test.describe('Cure Egypt Production E2E (Desktop + Mobile)', () => {
       await slotSelect.selectOption(optionValues[1]);
       await patientPage.getByRole('button', { name: 'Reserve appointment' }).click();
       await expect(
-        patientPage.getByText('Your appointment is reserved and awaiting payment.'),
-      ).toBeVisible();
+        patientPage.getByRole('status').filter({ hasText: /is reserved and awaiting payment/ }),
+      ).toHaveText(/^Your appointment \(.+\) is reserved and awaiting payment\.$/);
 
       // 4. Start Paymob checkout -> PAYMENT_BILLING_DETAILS_REQUIRED inline email prompt -> saves & opens Paymob.
       await patientPage.getByRole('button', { name: 'Pay now' }).click();

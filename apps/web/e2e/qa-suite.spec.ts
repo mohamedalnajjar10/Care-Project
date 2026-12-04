@@ -849,8 +849,8 @@ test.describe.serial('Cure Full-Project QA & Video Suite', () => {
       await slotSelect.selectOption(optionValues[1]);
       await page.getByRole('button', { name: 'Reserve appointment' }).click();
       await expect(
-        page.getByText('Your appointment is reserved and awaiting payment.'),
-      ).toBeVisible();
+        page.getByRole('status').filter({ hasText: /is reserved and awaiting payment/ }),
+      ).toHaveText(/^Your appointment \(.+\) is reserved and awaiting payment\.$/);
     } finally {
       await saveContextVideo(
         context,
