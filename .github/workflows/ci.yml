@@ -35,7 +35,8 @@ jobs:
       - name: Verify bidirectional audio and video over TURN
         env:
           CURE_E2E_TURN: '1'
-        run: npm run test:e2e --workspace=cure-web
+          REDIS_URL: redis://127.0.0.1:36379/3
+        run: npm run test:e2e --workspace=cure-web -- cure.spec.ts --grep "relays bidirectional WebRTC media"
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

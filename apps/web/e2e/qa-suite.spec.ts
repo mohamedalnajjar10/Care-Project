@@ -88,7 +88,7 @@ const DB_URL =
   process.env.E2E_DATABASE_URL ||
   process.env.DATABASE_URL ||
   'mysql://care:care-local@127.0.0.1:33306/care_dev';
-const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:36379';
+const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:36379/2';
 const MEILI_HOST = process.env.MEILI_HOST || 'http://127.0.0.1:37700';
 const MEILI_MASTER_KEY =
   process.env.MEILI_MASTER_KEY || 'care-local-meilisearch-key';
