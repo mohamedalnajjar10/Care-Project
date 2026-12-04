@@ -76,7 +76,7 @@ jobs:
                 'Content-Type': 'application/json',
                 Origin: 'https://web.example.test',
               },
-              body: JSON.stringify({ mobile: '+12025550190' }),
+              body: JSON.stringify({ mobile: '+201000000000' }),
             });
             assert.equal(challenge.status, 200);
             assert.equal((await challenge.json()).purpose, 'SIGN_IN');
