@@ -1202,7 +1202,7 @@ test.describe('Cure Egypt Production E2E (Desktop + Mobile)', () => {
       await doctorPage.getByRole('link', { name: 'Booking availability' }).click();
       await expect(doctorPage).toHaveURL(/\/doctor\/schedule/);
       await doctorPage.getByRole('button', { name: 'Publish slot' }).click();
-      await expect(doctorPage.getByText('Appointment slot published.')).toBeVisible();
+      await expect(doctorPage.getByText('Appointment slot published and immediately available to patients.')).toBeVisible();
 
       await doctorPage.getByRole('link', { name: 'Settlements' }).click();
       await expect(doctorPage).toHaveURL(/\/doctor\/settlements/);

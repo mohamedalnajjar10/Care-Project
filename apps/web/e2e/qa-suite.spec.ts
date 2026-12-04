@@ -1008,7 +1008,7 @@ test.describe.serial('Cure Full-Project QA & Video Suite', () => {
       await expect.poll(() => otps.get(fullDoctorPhone)).toMatch(/^\d{6}$/);
       await docOtp.fill(otps.get(fullDoctorPhone)!);
       await doctorPage.getByRole('button', { name: 'Verify code' }).click();
-      await expect(doctorPage).toHaveURL(/\/doctors/);
+      await expect(doctorPage).toHaveURL(/\/doctor(?:\?|$)/);
 
       // Both open /messages simultaneously
       await Promise.all([
@@ -1355,7 +1355,7 @@ test.describe.serial('Cure Full-Project QA & Video Suite', () => {
       await doctorPage.goto(`${webBase}/doctor/schedule`);
       await doctorPage.getByRole('button', { name: 'Publish slot' }).click();
       await expect(
-        doctorPage.getByText('Appointment slot published.'),
+        doctorPage.getByText('Appointment slot published and immediately available to patients.'),
       ).toBeVisible();
 
       await doctorPage.goto(`${webBase}/doctor/settlements`);
