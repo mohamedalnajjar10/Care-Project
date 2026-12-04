@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
+import { formatCairoDate } from '../lib/booking';
 import {
   directoryRequest,
   errorMessage,
@@ -207,10 +208,7 @@ export function DoctorProfile({
                           </span>
                         </div>
                         <time dateTime={review.createdAt}>
-                          {new Intl.DateTimeFormat('en', {
-                            dateStyle: 'medium',
-                            timeZone: 'UTC',
-                          }).format(new Date(review.createdAt))}
+                          {formatCairoDate(review.createdAt)}
                         </time>
                         {review.comment && <p>{review.comment}</p>}
                       </li>

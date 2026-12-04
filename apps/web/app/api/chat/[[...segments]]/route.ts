@@ -1,4 +1,4 @@
-import type { NextRequest } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 import { uuidPattern } from '../../../../lib/contracts';
 import {
   accessToken,
@@ -7,6 +7,28 @@ import {
   trustedOrigin,
   upstream,
 } from '../../../../lib/server-api';
+
+const PREVIEW_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/png',
+  'image/webp',
+]);
+
+function isSafePreviewUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:') return true;
+    if (
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost')
+    ) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 type Context = RouteContext<'/api/chat/[[...segments]]'>;
 
@@ -46,6 +68,53 @@ export async function GET(request: NextRequest, { params }: Context) {
       `/chat/conversations/${segments[1]}/attachments/${segments[3]}/download-url`,
       { headers: bearer(token) },
     );
+  }
+  if (
+    segments.length === 5 &&
+    segments[0] === 'conversations' &&
+    uuidPattern.test(segments[1]) &&
+    segments[2] === 'attachments' &&
+    uuidPattern.test(segments[3]) &&
+    segments[4] === 'preview'
+  ) {
+    const signedRes = await upstream(
+      `/chat/conversations/${segments[1]}/attachments/${segments[3]}/download-url`,
+      { headers: bearer(token) },
+    );
+    if (!signedRes.ok) return signedRes;
+    const payload = (await signedRes.json()) as {
+      downloadUrl?: string;
+      mimeType?: string;
+    };
+    if (
+      !payload.downloadUrl ||
+      !payload.mimeType ||
+      !PREVIEW_IMAGE_MIMES.has(payload.mimeType) ||
+      !isSafePreviewUrl(payload.downloadUrl)
+    ) {
+      return json({ message: 'Image preview is not available.' }, 415);
+    }
+    try {
+      const fileRes = await fetch(payload.downloadUrl, {
+        cache: 'no-store',
+        redirect: 'error',
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!fileRes.ok) {
+        return json({ message: 'Could not load image preview.' }, 502);
+      }
+      const bytes = await fileRes.arrayBuffer();
+      return new NextResponse(bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': payload.mimeType,
+          'Cache-Control': 'private, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    } catch {
+      return json({ message: 'Could not load image preview.' }, 502);
+    }
   }
   return json({ message: 'Page not found.' }, 404);
 }

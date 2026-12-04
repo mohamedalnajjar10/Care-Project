@@ -1,7 +1,17 @@
 import type { NextConfig } from 'next';
+import path from 'node:path';
 
 const config: NextConfig = {
+  ...(process.env.CURE_STANDALONE_BUILD === '1'
+    ? {
+        output: 'standalone',
+        outputFileTracingRoot: path.resolve(__dirname, '../..'),
+      }
+    : {}),
   poweredByHeader: false,
+  experimental: {
+    memoryBasedWorkersCount: true,
+  },
   async headers() {
     return [
       {

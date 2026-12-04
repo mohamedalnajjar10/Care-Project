@@ -33,6 +33,8 @@ before(async () => {
         body: Buffer.concat(body).toString(),
       });
       res.setHeader('Content-Type', 'application/json');
+      if (req.method === 'POST' && req.url === '/api/v1/payments/paymob/verify')
+        return res.end(JSON.stringify({ status: 'confirmed', appointmentId: id }));
       if (req.method === 'POST')
         return res.end(JSON.stringify({ checkoutUrl }));
       res.writeHead(429, { 'Retry-After-account': '23' });
@@ -145,4 +147,49 @@ test('relays the remaining wait when the account limit is reached', async () => 
   assert.equal(response.status, 429);
   assert.equal(response.headers.get('retry-after'), '23');
   await response.arrayBuffer();
+});
+
+test('verifies Paymob payments through the BFF with origin, auth, and payload sanitization', async () => {
+  const url = `${origin}/api/booking/verify-payment`;
+  const crossOrigin = await fetch(url, {
+    method: 'POST',
+    headers: {
+      origin: 'http://untrusted.example.test',
+      cookie: 'cure_access=test-access',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ transactionId: '586987170' }),
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  const anonymous = await fetch(url, {
+    method: 'POST',
+    headers: { origin, 'content-type': 'application/json' },
+    body: JSON.stringify({ transactionId: '586987170' }),
+  });
+  assert.equal(anonymous.status, 401);
+
+  const ok = await fetch(url, {
+    method: 'POST',
+    headers: {
+      origin,
+      cookie: 'cure_access=test-access',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      transactionId: '586987170',
+      orderId: '668866088',
+      appointmentId: id,
+      spoofedAmount: 1,
+    }),
+  });
+  assert.equal(ok.status, 200);
+  assert.deepEqual(await ok.json(), { status: 'confirmed', appointmentId: id });
+  const sent = calls.at(-1);
+  assert.equal(sent.path, '/api/v1/payments/paymob/verify');
+  assert.deepEqual(JSON.parse(sent.body), {
+    transactionId: '586987170',
+    orderId: '668866088',
+    appointmentId: id,
+  });
 });

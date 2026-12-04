@@ -50,6 +50,13 @@ describe('StorageService', () => {
       'application/pdf',
     );
     expect(put.method).toBe('PUT');
+    expect(put.headers).toEqual({
+      'Content-Type': 'application/pdf',
+      'If-None-Match': '*',
+    });
+    expect(new URL(put.url).searchParams.get('X-Amz-SignedHeaders')).toBe(
+      'content-type;host;if-none-match',
+    );
     expect(put.url).toContain('X-Amz-Algorithm=AWS4-HMAC-SHA256');
     expect(put.url).toContain('X-Amz-Signature=');
     const get = s3.presignDownload('conversations/c1/file.pdf');

@@ -1,3 +1,4 @@
+import { CallsService } from '../calls/calls.service';
 import {
   BadRequestException,
   ConflictException,
@@ -15,6 +16,8 @@ import {
   PaymentMethod,
   PaymentStatus,
   Prisma,
+  SettlementStatus,
+  UserRole,
 } from '@prisma/client';
 import { createHash } from 'node:crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
@@ -22,7 +25,14 @@ import { NotificationsService } from '../notifications/notifications.service';
 import { minorUnits, refundAmount } from '../payments/payment-money';
 import { ChatService } from '../chat/chat.service';
 import { SettlementsService } from '../settlements/settlements.service';
-import { AppointmentQueryDto } from './dto/appointment-query.dto';
+import { calendarDay, operationsTimezone } from './appointment-calendar';
+import { appointmentFilter, displayedStatus } from './appointment-filters';
+import {
+  AdminAppointmentQueryDto,
+  AppointmentPeriod,
+  AppointmentQueryDto,
+  AppointmentView as AppointmentViewFilter,
+} from './dto/appointment-query.dto';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
 import { UpdateAppointmentDto } from './dto/update-appointment.dto';
 
@@ -74,6 +84,26 @@ const appointmentSelect = {
 type AppointmentView = Prisma.AppointmentGetPayload<{
   select: typeof appointmentSelect;
 }>;
+const adminAppointmentSelect = {
+  id: true,
+  appointmentDate: true,
+  status: true,
+  expiresAt: true,
+  doctorProfile: { select: { user: { select: { fullName: true } } } },
+} satisfies Prisma.AppointmentSelect;
+
+const dashboardAppointmentSelect = {
+  id: true,
+  appointmentDate: true,
+  status: true,
+  expiresAt: true,
+  patient: { select: { fullName: true } },
+  payment: { select: { status: true } },
+} satisfies Prisma.AppointmentSelect;
+
+type DashboardAppointment = Prisma.AppointmentGetPayload<{
+  select: typeof dashboardAppointmentSelect;
+}>;
 type Tx = Prisma.TransactionClient;
 const slotSelect = {
   id: true,
@@ -94,6 +124,7 @@ export class AppointmentsService {
     private readonly config: ConfigService,
     @Optional() private readonly settlements?: SettlementsService,
     @Optional() private readonly chat?: ChatService,
+    @Optional() private readonly calls?: CallsService,
   ) {}
 
   private setting(key: string, fallback: number, max: number) {
@@ -240,11 +271,14 @@ export class AppointmentsService {
   }
 
   private view(appointment: AppointmentView, now: Date) {
-    return appointment.status === State.PENDING &&
-      appointment.expiresAt &&
-      appointment.expiresAt <= now
-      ? { ...appointment, status: State.EXPIRED }
-      : appointment;
+    const status = displayedStatus(
+      appointment.status,
+      appointment.expiresAt,
+      now,
+    );
+    return status === appointment.status
+      ? appointment
+      : { ...appointment, status };
   }
 
   async createAppointment(
@@ -377,7 +411,7 @@ export class AppointmentsService {
     const cutoff = new Date(
       now.getTime() + doctor.bookingLeadTimeMinutes * 60_000,
     );
-    const horizon = new Date(now.getTime() + 31 * 86_400_000);
+    const horizon = new Date(now.getTime() + 90 * 86_400_000);
     const [slots, legacy] = await Promise.all([
       this.prisma.appointmentSlot.findMany({
         where: {
@@ -411,6 +445,7 @@ export class AppointmentsService {
     ]);
     return {
       ...doctor,
+      clinicTimezone: operationsTimezone,
       slots: slots.filter(
         (slot) =>
           !legacy.some(
@@ -551,50 +586,373 @@ export class AppointmentsService {
     }
   }
 
-  private async list(
+  private async list<T extends Prisma.AppointmentSelect>(
     where: Prisma.AppointmentWhereInput,
     query: AppointmentQueryDto,
+    select: T,
+    timeZone = operationsTimezone,
   ) {
     const page = query.page ?? 1;
     const limit = query.limit ?? 10;
+    const skip = (page - 1) * limit;
     const now = await this.now(this.prisma);
-    const status =
-      query.status === State.EXPIRED
-        ? {
-            OR: [
-              { status: State.EXPIRED },
-              { status: State.PENDING, expiresAt: { lte: now } },
-            ],
-          }
-        : query.status === State.PENDING
-          ? {
-              status: State.PENDING,
-              OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
-            }
-          : { status: query.status };
-    const filter: Prisma.AppointmentWhereInput = { AND: [where, status] };
+    const filter: Prisma.AppointmentWhereInput = {
+      AND: [where, appointmentFilter(query, now, timeZone)],
+    };
+
+    if (query.view === AppointmentViewFilter.ACTIVE) {
+      const confirmedWhere: Prisma.AppointmentWhereInput = {
+        AND: [filter, { status: { in: [State.CONFIRMED, State.RESCHEDULED] } }],
+      };
+      const pendingWhere: Prisma.AppointmentWhereInput = {
+        AND: [filter, { status: State.PENDING }],
+      };
+      const activeOrder: Prisma.AppointmentOrderByWithRelationInput[] = [
+        { appointmentDate: 'asc' },
+        { id: 'asc' },
+      ];
+      const [confirmedTotal, pendingTotal] = await Promise.all([
+        this.prisma.appointment.count({ where: confirmedWhere }),
+        this.prisma.appointment.count({ where: pendingWhere }),
+      ]);
+      const total = confirmedTotal + pendingTotal;
+      const confirmedTake =
+        skip < confirmedTotal ? Math.min(limit, confirmedTotal - skip) : 0;
+      const pendingSkip = Math.max(0, skip - confirmedTotal);
+      const pendingTake = limit - confirmedTake;
+
+      const [confirmedRows, pendingRows] = await Promise.all([
+        confirmedTake > 0
+          ? this.prisma.appointment.findMany({
+              where: confirmedWhere,
+              select,
+              orderBy: activeOrder,
+              skip,
+              take: confirmedTake,
+            })
+          : Promise.resolve([]),
+        pendingTake > 0
+          ? this.prisma.appointment.findMany({
+              where: pendingWhere,
+              select,
+              orderBy: activeOrder,
+              skip: pendingSkip,
+              take: pendingTake,
+            })
+          : Promise.resolve([]),
+      ]);
+      return {
+        now,
+        rows: [...confirmedRows, ...pendingRows],
+        meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
+      };
+    }
+
+    const chronological =
+      query.period === AppointmentPeriod.UPCOMING ||
+      query.period === AppointmentPeriod.TODAY;
+    const orderBy: Prisma.AppointmentOrderByWithRelationInput[] =
+      query.view === AppointmentViewFilter.HISTORY
+        ? [{ updatedAt: 'desc' }, { appointmentDate: 'desc' }, { id: 'asc' }]
+        : [{ appointmentDate: chronological ? 'asc' : 'desc' }, { id: 'asc' }];
     const [rows, total] = await Promise.all([
       this.prisma.appointment.findMany({
         where: filter,
-        select: appointmentSelect,
-        orderBy: [{ appointmentDate: 'desc' }, { id: 'asc' }],
-        skip: (page - 1) * limit,
+        select,
+        orderBy,
+        skip,
         take: limit,
       }),
       this.prisma.appointment.count({ where: filter }),
     ]);
     return {
-      data: rows.map((row) => this.view(row, now)),
+      now,
+      rows,
       meta: { total, page, limit, totalPages: Math.ceil(total / limit) },
     };
   }
 
+  private async listForParticipant(
+    where: Prisma.AppointmentWhereInput,
+    query: AppointmentQueryDto,
+    timeZone?: string,
+  ) {
+    const { rows, now, meta } = await this.list(
+      where,
+      query,
+      appointmentSelect,
+      timeZone,
+    );
+    return { data: rows.map((row) => this.view(row, now)), meta };
+  }
+
   getPatientAppointments(patientId: string, query: AppointmentQueryDto) {
-    return this.list({ patientId }, query);
+    return this.listForParticipant({ patientId }, query);
   }
 
   async getDoctorAppointments(userId: string, query: AppointmentQueryDto) {
-    return this.list({ doctorProfile: { userId } }, query);
+    const doctor =
+      query.from || query.to || query.period === AppointmentPeriod.TODAY
+        ? await this.prisma.doctorProfile.findUnique({
+            where: { userId },
+            select: { clinicTimezone: true },
+          })
+        : undefined;
+    return this.listForParticipant(
+      { doctorProfile: { userId } },
+      query,
+      doctor?.clinicTimezone,
+    );
+  }
+
+  async getAdminAppointments(query: AdminAppointmentQueryDto) {
+    const doctor = query.doctor?.trim();
+    const { rows, now, meta } = await this.list(
+      doctor
+        ? { doctorProfile: { user: { fullName: { contains: doctor } } } }
+        : {},
+      query,
+      adminAppointmentSelect,
+      operationsTimezone,
+    );
+    return {
+      data: rows.map(
+        ({ id, appointmentDate, status, expiresAt, doctorProfile }) => ({
+          id,
+          appointmentDate,
+          status: displayedStatus(status, expiresAt, now),
+          doctorName: doctorProfile.user.fullName,
+        }),
+      ),
+      meta,
+      timeZone: operationsTimezone,
+    };
+  }
+
+  async getAdminOverview() {
+    const now = await this.now(this.prisma);
+    const date = calendarDay(now, operationsTimezone);
+    const [yearText, monthText] = date.split('-');
+    const periodYear = Number(yearText);
+    const periodMonth = Number(monthText);
+    const primaryCurrency = 'EGP';
+    const formatMinor = (minor: number) => (minor / 100).toFixed(2);
+
+    const [
+      appointmentsToday,
+      users,
+      settlementsByStatusAndCurrency,
+      monthSettlementTotals,
+      paymentStatuses,
+      legacyMixedSettlements,
+    ] = await Promise.all([
+      this.prisma.appointment.count({
+        where: appointmentFilter(
+          { period: AppointmentPeriod.TODAY },
+          now,
+          operationsTimezone,
+        ),
+      }),
+      this.prisma.user.groupBy({
+        by: ['role'],
+        where: { isActive: true },
+        _count: { _all: true },
+      }),
+      this.prisma.doctorSettlement.groupBy({
+        by: ['status', 'currency'],
+        where: {
+          legacyMixedCurrency: false,
+        },
+        _count: { _all: true },
+        _sum: {
+          grossMinor: true,
+          refundedMinor: true,
+          retainedMinor: true,
+          platformFeeMinor: true,
+          netPayoutMinor: true,
+        },
+      }),
+      this.prisma.doctorSettlement.aggregate({
+        where: {
+          periodYear,
+          periodMonth,
+          currency: primaryCurrency,
+          legacyMixedCurrency: false,
+        },
+        _sum: {
+          grossMinor: true,
+          refundedMinor: true,
+          platformFeeMinor: true,
+          netPayoutMinor: true,
+        },
+      }),
+      this.prisma.payment.groupBy({
+        by: ['status'],
+        where: {
+          status: {
+            in: [
+              PaymentStatus.COMPLETED,
+              PaymentStatus.PROCESSING,
+              PaymentStatus.REFUND_PENDING,
+              PaymentStatus.REFUND_FAILED,
+            ],
+          },
+        },
+        _count: { _all: true },
+      }),
+      this.prisma.doctorSettlement.count({
+        where: { legacyMixedCurrency: true },
+      }),
+    ]);
+
+    const activeUsers = (role: UserRole) =>
+      users.find((row) => row.role === role)?._count._all ?? 0;
+
+    const settlementCount = (status: SettlementStatus) =>
+      settlementsByStatusAndCurrency
+        .filter((row) => row.status === status)
+        .reduce((sum, row) => sum + row._count._all, 0);
+
+    const primarySettlements = settlementsByStatusAndCurrency.filter(
+      (row) => row.currency === primaryCurrency,
+    );
+
+    const sumPrimaryField = (
+      selector: (row: (typeof primarySettlements)[number]) => number | null,
+    ) => primarySettlements.reduce((sum, row) => sum + (selector(row) ?? 0), 0);
+
+    const statusPayout = (status: SettlementStatus) => {
+      const row = primarySettlements.find((item) => item.status === status);
+      return {
+        count: row?._count._all ?? 0,
+        amount: formatMinor(row?._sum.netPayoutMinor ?? 0),
+      };
+    };
+
+    const paymentCount = (status: PaymentStatus) =>
+      paymentStatuses.find((row) => row.status === status)?._count._all ?? 0;
+
+    const draftPayout = statusPayout(SettlementStatus.DRAFT);
+    const approvedPayout = statusPayout(SettlementStatus.APPROVED);
+    const paidPayout = statusPayout(SettlementStatus.PAID);
+
+    return {
+      date,
+      timeZone: operationsTimezone,
+      appointmentsToday,
+      activePatients: activeUsers(UserRole.PATIENT),
+      activeDoctors: activeUsers(UserRole.DOCTOR),
+      activeAdmins: activeUsers(UserRole.ADMIN),
+      draftSettlements: settlementCount(SettlementStatus.DRAFT),
+      approvedSettlements: settlementCount(SettlementStatus.APPROVED),
+      financials: {
+        currency: primaryCurrency,
+        currentPeriod: { year: periodYear, month: periodMonth },
+        grossCollectedAmount: formatMinor(
+          sumPrimaryField((row) => row._sum.grossMinor),
+        ),
+        refundedAmount: formatMinor(
+          sumPrimaryField((row) => row._sum.refundedMinor),
+        ),
+        retainedAmount: formatMinor(
+          sumPrimaryField((row) => row._sum.retainedMinor),
+        ),
+        platformFeeAmount: formatMinor(
+          sumPrimaryField((row) => row._sum.platformFeeMinor),
+        ),
+        doctorNetPayoutsAmount: formatMinor(
+          sumPrimaryField((row) => row._sum.netPayoutMinor),
+        ),
+        monthGrossAmount: formatMinor(
+          monthSettlementTotals._sum.grossMinor ?? 0,
+        ),
+        monthPlatformFeeAmount: formatMinor(
+          monthSettlementTotals._sum.platformFeeMinor ?? 0,
+        ),
+        monthNetPayoutAmount: formatMinor(
+          monthSettlementTotals._sum.netPayoutMinor ?? 0,
+        ),
+        monthRefundedAmount: formatMinor(
+          monthSettlementTotals._sum.refundedMinor ?? 0,
+        ),
+        draftPayoutCount: draftPayout.count,
+        draftPayoutAmount: draftPayout.amount,
+        approvedPayoutCount: approvedPayout.count,
+        approvedPayoutAmount: approvedPayout.amount,
+        paidPayoutCount: paidPayout.count,
+        paidPayoutAmount: paidPayout.amount,
+        completedPayments: paymentCount(PaymentStatus.COMPLETED),
+        processingPayments: paymentCount(PaymentStatus.PROCESSING),
+        pendingRefundPayments: paymentCount(PaymentStatus.REFUND_PENDING),
+        failedRefundPayments: paymentCount(PaymentStatus.REFUND_FAILED),
+        legacyMixedSettlements,
+      },
+    };
+  }
+
+  async getDoctorOverview(userId: string) {
+    const doctor = await this.prisma.doctorProfile.findUnique({
+      where: { userId },
+      select: { id: true, clinicTimezone: true },
+    });
+    if (!doctor) return { schedule: null };
+
+    const now = await this.now(this.prisma);
+    const today: Prisma.AppointmentWhereInput = {
+      doctorProfileId: doctor.id,
+      ...appointmentFilter(
+        { period: AppointmentPeriod.TODAY },
+        now,
+        doctor.clinicTimezone,
+      ),
+    };
+    const upcoming: Prisma.AppointmentWhereInput = {
+      doctorProfileId: doctor.id,
+      appointmentDate: { gte: now },
+      status: { in: [State.CONFIRMED, State.RESCHEDULED] },
+    };
+    const orderBy = [
+      { appointmentDate: 'asc' },
+      { id: 'asc' },
+    ] satisfies Prisma.AppointmentOrderByWithRelationInput[];
+    const [next, rows, totalToday] = await Promise.all([
+      this.prisma.appointment.findFirst({
+        where: upcoming,
+        select: dashboardAppointmentSelect,
+        orderBy,
+      }),
+      this.prisma.appointment.findMany({
+        where: today,
+        select: dashboardAppointmentSelect,
+        orderBy,
+        take: 8,
+      }),
+      this.prisma.appointment.count({ where: today }),
+    ]);
+    const present = ({
+      id,
+      appointmentDate,
+      status,
+      expiresAt,
+      patient,
+      payment,
+    }: DashboardAppointment) => ({
+      id,
+      appointmentDate,
+      status: displayedStatus(status, expiresAt, now),
+      patientName: patient.fullName,
+      paid: payment?.status === PaymentStatus.COMPLETED,
+    });
+    return {
+      schedule: {
+        timeZone: doctor.clinicTimezone,
+        date: calendarDay(now, doctor.clinicTimezone),
+        asOf: now,
+        next: next ? present(next) : null,
+        today: rows.map(present),
+        totalToday,
+      },
+    };
   }
 
   async getDoctorTodayAppointments(userId: string) {
@@ -705,6 +1063,8 @@ export class AppointmentsService {
       const now = await this.now(tx);
       if (dto.status === State.CANCELLED && current.status === State.CANCELLED)
         return { appointment: current, changed: false };
+      if (dto.status === State.COMPLETED && current.status === State.COMPLETED)
+        return { appointment: current, changed: false };
       if (
         !activeStates.includes(current.status) ||
         this.view(current, now).status === State.EXPIRED
@@ -732,13 +1092,12 @@ export class AppointmentsService {
         );
       if (
         dto.status === State.COMPLETED &&
-        ((current.status !== State.CONFIRMED &&
-          current.status !== State.RESCHEDULED) ||
-          current.appointmentDate.getTime() + slotLength > now.getTime())
+        current.status !== State.CONFIRMED &&
+        current.status !== State.RESCHEDULED
       ) {
         throw this.conflict(
           'BOOKING_NOT_COMPLETABLE',
-          'Only a confirmed appointment that has ended can be completed.',
+          'Only a confirmed appointment can be completed.',
         );
       }
       const outsideRefundWindow =
@@ -809,11 +1168,49 @@ export class AppointmentsService {
         },
         select: appointmentSelect,
       });
+      const closedCalls =
+        target || dto.status
+          ? await this.calls?.closeAppointmentCallsInTx(tx, id, now)
+          : undefined;
+      const endedStatus =
+        dto.status === State.COMPLETED || dto.status === State.CANCELLED
+          ? dto.status
+          : undefined;
+      const chatUpdate = endedStatus
+        ? await this.chat?.recordConsultationEndedInTx(tx, {
+            patientId: appointment.patientId,
+            doctorProfileId: appointment.doctorProfileId,
+            appointmentId: appointment.id,
+            actorUserId: userId,
+            reason: endedStatus,
+            now,
+          })
+        : undefined;
       return {
         appointment,
+        closedCalls,
+        chatUpdate,
+        endedStatus,
         changed: Boolean(dto.status === State.CANCELLED || target),
       };
     });
+    const participants = [
+      updated.appointment.patientId,
+      updated.appointment.doctorProfile.userId,
+    ];
+    if (updated.closedCalls?.length) {
+      this.calls?.publishClosedCalls(updated.closedCalls, participants);
+    }
+    if (updated.endedStatus) {
+      this.calls?.publishAppointmentEnded(
+        updated.appointment.id,
+        participants,
+        updated.endedStatus,
+      );
+    }
+    if (updated.chatUpdate) {
+      this.chat?.publishConversationUpdate(updated.chatUpdate);
+    }
     if (updated.changed) {
       const { appointment } = updated;
       const recipient =
@@ -930,6 +1327,7 @@ export class AppointmentsService {
           paymentMethod: true,
           paymentIntentId: true,
           completedAt: true,
+          paymobOrderId: true,
           paymobCheckoutUrl: true,
         },
       });
@@ -956,16 +1354,18 @@ export class AppointmentsService {
     transactionId: string;
     amountReceived: number;
     currency: string;
+    verifiedPaymentId?: string;
   }) {
     const payment = await this.prisma.payment.findUnique({
       where: { paymobOrderId: capture.orderId },
       select: { id: true },
     });
-    if (!payment) return;
+    const paymentId = payment?.id ?? capture.verifiedPaymentId;
+    if (!paymentId) return;
     return this.recordVerifiedCapture({
       ...capture,
       method: PaymentMethod.PAYMOB,
-      paymentId: payment.id,
+      paymentId,
     });
   }
 
@@ -976,6 +1376,7 @@ export class AppointmentsService {
     transactionId: string;
     amountReceived: number;
     currency: string;
+    verifiedPaymentId?: string;
   }) {
     const updated = await this.write(async (tx) => {
       const initial = await tx.payment.findUnique({
@@ -1001,6 +1402,7 @@ export class AppointmentsService {
           paymentMethod: true,
           paymentIntentId: true,
           paymobOrderId: true,
+          checkoutStartedAt: true,
           completedAt: true,
         },
       });
@@ -1008,9 +1410,14 @@ export class AppointmentsService {
         capture.method === PaymentMethod.PAYMOB
           ? payment.paymobOrderId
           : payment.paymentIntentId;
+      const canBindPaymobOrder =
+        capture.method === PaymentMethod.PAYMOB &&
+        capture.verifiedPaymentId === capture.paymentId &&
+        orderId === null &&
+        payment.checkoutStartedAt !== null;
       if (
         payment.paymentMethod !== capture.method ||
-        orderId !== capture.orderId ||
+        (orderId !== capture.orderId && !canBindPaymobOrder) ||
         minorUnits(payment.amount) !== capture.amountReceived ||
         payment.currency !== capture.currency
       ) {
@@ -1040,10 +1447,22 @@ export class AppointmentsService {
         appointment.appointmentDate > now &&
         !!appointment.slotId &&
         reservation?.slotId === appointment.slotId;
-      await tx.payment.update({
-        where: { id: capture.paymentId },
+      const captured = await tx.payment.updateMany({
+        where: {
+          id: capture.paymentId,
+          status: PaymentStatus.PROCESSING,
+          ...(capture.method === PaymentMethod.PAYMOB
+            ? {
+                OR: [
+                  { paymobOrderId: capture.orderId },
+                  ...(canBindPaymobOrder ? [{ paymobOrderId: null }] : []),
+                ],
+              }
+            : {}),
+        },
         data: {
           transactionId: capture.transactionId,
+          ...(canBindPaymobOrder ? { paymobOrderId: capture.orderId } : {}),
           completedAt: now,
           status: canConfirm
             ? PaymentStatus.COMPLETED
@@ -1053,6 +1472,12 @@ export class AppointmentsService {
             : { refundAmount: payment.amount, refundRequestedAt: now }),
         },
       });
+      if (!captured.count) {
+        throw this.conflict(
+          'PAYMENT_DETAILS_MISMATCH',
+          'Could not match the verified payment.',
+        );
+      }
       if (!canConfirm) return null;
       await this.settlements?.recordCaptureInTx(tx, {
         paymentId: capture.paymentId,
@@ -1063,26 +1488,40 @@ export class AppointmentsService {
         amountMinor: capture.amountReceived,
         occurredAt: now,
       });
-      await this.chat?.ensureConversationInTx(tx, {
+      const conversation = await this.chat?.ensureConversationInTx(tx, {
         patientId: appointment.patientId,
         doctorProfileId: appointment.doctorProfileId,
       });
-      return tx.appointment.update({
+      const confirmed = await tx.appointment.update({
         where: { id: appointment.id },
         data: { status: State.CONFIRMED, expiresAt: null },
         select: appointmentSelect,
       });
+      return {
+        appointment: confirmed,
+        conversationId: conversation?.id ?? null,
+      };
     });
     if (!updated) return;
+    if (updated.conversationId) {
+      this.chat?.publishConversationReopened({
+        conversationId: updated.conversationId,
+        patientId: updated.appointment.patientId,
+        doctorUserId: updated.appointment.doctorProfile.userId,
+        appointmentId: updated.appointment.id,
+        appointmentDate: updated.appointment.appointmentDate,
+        appointmentStatus: updated.appointment.status,
+      });
+    }
     await this.notify(
-      updated,
-      updated.doctorProfile.userId,
+      updated.appointment,
+      updated.appointment.doctorProfile.userId,
       NotificationType.APPOINTMENT_CONFIRMED,
       'Appointment confirmed',
     );
     await this.notify(
-      updated,
-      updated.patientId,
+      updated.appointment,
+      updated.appointment.patientId,
       NotificationType.APPOINTMENT_CONFIRMED,
       'Appointment confirmed',
     );

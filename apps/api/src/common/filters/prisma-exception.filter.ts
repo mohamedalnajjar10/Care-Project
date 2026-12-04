@@ -90,7 +90,20 @@ export class PrismaExceptionFilter implements ExceptionFilter {
           path,
         };
       }
+      case 'P2021':
+      case 'P2022': {
+        this.logger.error(
+          `Prisma schema mismatch (${error.code}) on ${path}: ${error.message}`,
+        );
+        return {
+          statusCode: INTERNAL_ERROR_STATUS,
+          message: 'Internal server error',
+          code: 'INTERNAL_ERROR',
+          path,
+        };
+      }
       default: {
+        this.logger.warn(`Prisma known error (${error.code}) on ${path}`);
         return {
           statusCode: BAD_REQUEST_STATUS,
           message: 'Database request error',

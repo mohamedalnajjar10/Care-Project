@@ -20,6 +20,11 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
   }
 
   async validate(payload: JwtPayload) {
+    // Invalidate WebRTC credentials issued by older deployments.
+    if (!payload || typeof payload !== 'object' || 'roomName' in payload) {
+      throw new UnauthorizedException();
+    }
+
     const user = await this.usersService.findById(payload.sub);
 
     if (!user) {

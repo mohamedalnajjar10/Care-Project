@@ -1,5 +1,10 @@
 import type { NextRequest } from 'next/server';
 import {
+  operationsBody,
+  operationsMutation,
+  operationsSession,
+} from '../../../lib/operations-server';
+import {
   accessToken,
   bearer,
   json,
@@ -17,36 +22,46 @@ export async function PATCH(request: NextRequest) {
   if (!trustedOrigin(request)) {
     return json({ message: 'Request origin not allowed.' }, 403);
   }
-  const token = await accessToken();
-  if (!token) return json({ message: 'Please sign in.' }, 401);
-
-  const meResponse = await upstream('/auth/me', { headers: bearer(token) });
-  if (!meResponse.ok) return meResponse;
-  const me = (await meResponse.json()) as { id?: string };
-  if (!me.id) return json({ message: 'Profile not found.' }, 404);
-
-  const rawBody = (await request.json().catch(() => null)) as {
-    fullName?: unknown;
-    email?: unknown;
-  } | null;
-  if (!rawBody || typeof rawBody !== 'object') {
-    return json({ message: 'Enter valid profile details.' }, 400);
+  const access = await operationsSession();
+  if (access.response) return access.response;
+  const input = await operationsBody(request);
+  if (input.response) return input.response;
+  const rawBody = input.body;
+  if (
+    Object.keys(rawBody).some((key) => key !== 'fullName' && key !== 'email')
+  ) {
+    return json(
+      { message: 'Only the name and email can be changed here.' },
+      400,
+    );
   }
-
-  const payload: Record<string, string> = {};
+  const payload: Record<string, string | null> = {};
   if (typeof rawBody.fullName === 'string' && rawBody.fullName.trim()) {
     payload.fullName = rawBody.fullName.trim();
+  } else if ('fullName' in rawBody) {
+    return json({ message: 'Enter a valid name.' }, 400);
   }
   if (typeof rawBody.email === 'string' && rawBody.email.trim()) {
     payload.email = rawBody.email.trim().toLowerCase();
+  } else if (rawBody.email === null) {
+    payload.email = null;
+  } else if ('email' in rawBody) {
+    return json({ message: 'Enter a valid email.' }, 400);
   }
   if (!Object.keys(payload).length) {
     return json({ message: 'Provide a name or email to update.' }, 400);
   }
 
-  return upstream(`/user/update/${me.id}`, {
-    method: 'PATCH',
-    headers: { ...bearer(token), 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const response = await operationsMutation(
+    `/user/update/${access.profile.id}`,
+    access.token,
+    'PATCH',
+    payload,
+  );
+  if (!response.ok) return response;
+  const { fullName, email } = (await response.json()) as {
+    fullName: string;
+    email: string | null;
+  };
+  return json({ fullName, email });
 }

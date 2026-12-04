@@ -225,8 +225,8 @@ model DoctorProfile {
   specialty       Specialty        @relation(fields: [specialtyId], references: [id], onDelete: Restrict)
   hospitalName    String           @db.VarChar(255)
   workingHours    String           @db.VarChar(100)
-  clinicTimezone  String           @default("UTC") @db.VarChar(64)
-  bookingLeadTimeMinutes Int       @default(60)
+  clinicTimezone  String           @default("Africa/Cairo") @db.VarChar(64)
+  bookingLeadTimeMinutes Int       @default(0)
   experience      Int              @default(0)
   consultationFee Decimal          @default(0) @db.Decimal(10, 2)
   rating          Float            @default(0.0)
@@ -382,6 +382,7 @@ model DoctorSettlement {
   periodYear       Int
   periodMonth      Int
   currency         String                  @default("EGP") @db.VarChar(3)
+  legacyMixedCurrency Boolean              @default(false)
   grossMinor       Int                     @default(0)
   refundedMinor    Int                     @default(0)
   retainedMinor    Int                     @default(0)
@@ -396,7 +397,7 @@ model DoctorSettlement {
   createdAt        DateTime                @default(now())
   updatedAt        DateTime                @updatedAt
 
-  @@unique([doctorProfileId, periodYear, periodMonth])
+  @@unique([doctorProfileId, periodYear, periodMonth, currency], map: "DoctorSettlement_doctor_period_currency_key")
   @@index([status, periodYear, periodMonth])
 }
 
@@ -493,6 +494,7 @@ model CallSession {
   createdAt      DateTime      @default(now())
   updatedAt      DateTime      @updatedAt
 
+  // A migration enforces one RINGING/ACTIVE row per appointment with a functional unique index.
   @@index([appointmentId, status])
   @@index([status, expiresAt])
 }

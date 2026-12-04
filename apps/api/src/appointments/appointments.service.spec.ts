@@ -9,7 +9,10 @@ import {
   PaymentMethod,
   PaymentStatus,
   Prisma,
+  SettlementStatus,
+  UserRole,
 } from '@prisma/client';
+import type { CallsService } from '../calls/calls.service';
 import type { ChatService } from '../chat/chat.service';
 import type { NotificationsService } from '../notifications/notifications.service';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -43,11 +46,23 @@ describe('AppointmentsService', () => {
   const doctorFindUnique = jest.fn();
   const paymentUpsert = jest.fn();
   const paymentUpdate = jest.fn();
+  const paymentUpdateMany = jest.fn();
   const paymentFindUnique = jest.fn();
   const paymentFindUniqueOrThrow = jest.fn();
+  const paymentGroupBy = jest.fn();
+  const userGroupBy = jest.fn();
+  const settlementGroupBy = jest.fn();
+  const settlementAggregate = jest.fn();
+  const settlementCount = jest.fn();
   const createNotification = jest.fn();
   const recordCaptureInTx = jest.fn();
   const ensureConversationInTx = jest.fn();
+  const recordConsultationEndedInTx = jest.fn();
+  const publishConversationUpdate = jest.fn();
+  const publishConversationReopened = jest.fn();
+  const closeAppointmentCallsInTx = jest.fn();
+  const publishClosedCalls = jest.fn();
+  const publishAppointmentEnded = jest.fn();
 
   const tx = {
     $queryRaw: queryRaw,
@@ -81,8 +96,18 @@ describe('AppointmentsService', () => {
     payment: {
       upsert: paymentUpsert,
       update: paymentUpdate,
+      updateMany: paymentUpdateMany,
       findUnique: paymentFindUnique,
       findUniqueOrThrow: paymentFindUniqueOrThrow,
+      groupBy: paymentGroupBy,
+    },
+    user: {
+      groupBy: userGroupBy,
+    },
+    doctorSettlement: {
+      groupBy: settlementGroupBy,
+      aggregate: settlementAggregate,
+      count: settlementCount,
     },
   };
 
@@ -101,7 +126,17 @@ describe('AppointmentsService', () => {
       BOOKING_HOLD_MINUTES: '15',
     }),
     { recordCaptureInTx } as unknown as SettlementsService,
-    { ensureConversationInTx } as unknown as ChatService,
+    {
+      ensureConversationInTx,
+      recordConsultationEndedInTx,
+      publishConversationUpdate,
+      publishConversationReopened,
+    } as unknown as ChatService,
+    {
+      closeAppointmentCallsInTx,
+      publishClosedCalls,
+      publishAppointmentEnded,
+    } as unknown as CallsService,
   );
 
   const slot = {
@@ -349,7 +384,7 @@ describe('AppointmentsService', () => {
   });
 
   it('records settlement capture and opens chat conversation atomically on verified payment', async () => {
-    paymentUpdate.mockResolvedValue({});
+    paymentUpdateMany.mockResolvedValue({ count: 1 });
     appointmentUpdate.mockResolvedValue({
       ...baseAppointment,
       status: State.CONFIRMED,
@@ -405,5 +440,196 @@ describe('AppointmentsService', () => {
       patientId: 'patient-1',
       doctorProfileId: 'doc-prof-1',
     });
+  });
+
+  it('aggregates financial metrics, payout pipeline, and payment alerts in admin overview', async () => {
+    appointmentCount.mockResolvedValueOnce(6);
+    userGroupBy.mockResolvedValueOnce([
+      { role: UserRole.PATIENT, _count: { _all: 40 } },
+      { role: UserRole.DOCTOR, _count: { _all: 8 } },
+      { role: UserRole.ADMIN, _count: { _all: 2 } },
+    ]);
+    settlementGroupBy.mockResolvedValueOnce([
+      {
+        status: SettlementStatus.DRAFT,
+        currency: 'EGP',
+        _count: { _all: 2 },
+        _sum: {
+          grossMinor: 100000,
+          refundedMinor: 10000,
+          retainedMinor: 90000,
+          platformFeeMinor: 2700,
+          netPayoutMinor: 87300,
+        },
+      },
+      {
+        status: SettlementStatus.APPROVED,
+        currency: 'EGP',
+        _count: { _all: 1 },
+        _sum: {
+          grossMinor: 50000,
+          refundedMinor: 0,
+          retainedMinor: 50000,
+          platformFeeMinor: 1500,
+          netPayoutMinor: 48500,
+        },
+      },
+      {
+        status: SettlementStatus.PAID,
+        currency: 'EGP',
+        _count: { _all: 3 },
+        _sum: {
+          grossMinor: 200000,
+          refundedMinor: 20000,
+          retainedMinor: 180000,
+          platformFeeMinor: 5400,
+          netPayoutMinor: 174600,
+        },
+      },
+    ]);
+    settlementAggregate.mockResolvedValueOnce({
+      _sum: {
+        grossMinor: 100000,
+        refundedMinor: 10000,
+        platformFeeMinor: 2700,
+        netPayoutMinor: 87300,
+      },
+    });
+    paymentGroupBy.mockResolvedValueOnce([
+      { status: PaymentStatus.COMPLETED, _count: { _all: 14 } },
+      { status: PaymentStatus.PROCESSING, _count: { _all: 1 } },
+      { status: PaymentStatus.REFUND_PENDING, _count: { _all: 2 } },
+      { status: PaymentStatus.REFUND_FAILED, _count: { _all: 1 } },
+    ]);
+    settlementCount.mockResolvedValueOnce(0);
+
+    const overview = await service.getAdminOverview();
+
+    expect(overview).toEqual({
+      date: '2026-11-29',
+      timeZone: 'Africa/Cairo',
+      appointmentsToday: 6,
+      activePatients: 40,
+      activeDoctors: 8,
+      activeAdmins: 2,
+      draftSettlements: 2,
+      approvedSettlements: 1,
+      financials: {
+        currency: 'EGP',
+        currentPeriod: { year: 2026, month: 11 },
+        grossCollectedAmount: '3500.00',
+        refundedAmount: '300.00',
+        retainedAmount: '3200.00',
+        platformFeeAmount: '96.00',
+        doctorNetPayoutsAmount: '3104.00',
+        monthGrossAmount: '1000.00',
+        monthPlatformFeeAmount: '27.00',
+        monthNetPayoutAmount: '873.00',
+        monthRefundedAmount: '100.00',
+        draftPayoutCount: 2,
+        draftPayoutAmount: '873.00',
+        approvedPayoutCount: 1,
+        approvedPayoutAmount: '485.00',
+        paidPayoutCount: 3,
+        paidPayoutAmount: '1746.00',
+        completedPayments: 14,
+        processingPayments: 1,
+        pendingRefundPayments: 2,
+        failedRefundPayments: 1,
+        legacyMixedSettlements: 0,
+      },
+    });
+  });
+
+  it('allows the owning doctor to end an active confirmed consultation early, closing calls and chat atomically', async () => {
+    const activeVisit = {
+      ...baseAppointment,
+      status: State.CONFIRMED,
+      expiresAt: null,
+      appointmentDate: new Date(now.getTime() + 10 * 60_000),
+      payment: {
+        id: 'pay-1',
+        amount: new Prisma.Decimal('200.00'),
+        currency: 'EGP',
+        status: PaymentStatus.COMPLETED,
+        paymentMethod: PaymentMethod.PAYMOB,
+        refundAmount: null,
+        refundedAt: null,
+        completedAt: now,
+      },
+    };
+    const completedVisit = { ...activeVisit, status: State.COMPLETED };
+    const closedCall = { id: 'call-1', status: 'ENDED' };
+    const chatUpdate = {
+      conversationId: 'conv-1',
+      recipients: ['patient-1', 'doc-user-1'],
+      systemMessage: { id: 'sys-1', type: 'SYSTEM', body: 'Ended' },
+      access: {
+        canSendMessages: false,
+        closedReason: 'CONSULTATION_ENDED',
+        activeAppointmentId: null,
+        activeAppointmentDate: null,
+        activeAppointmentStatus: null,
+      },
+    };
+
+    appointmentFindUnique.mockResolvedValueOnce(activeVisit);
+    appointmentFindUniqueOrThrow.mockResolvedValueOnce(activeVisit);
+    appointmentUpdate.mockResolvedValueOnce(completedVisit);
+    closeAppointmentCallsInTx.mockResolvedValueOnce([closedCall]);
+    recordConsultationEndedInTx.mockResolvedValueOnce(chatUpdate);
+
+    const result = await service.updateAppointment('doc-user-1', 'app-1', {
+      status: State.COMPLETED,
+    });
+
+    expect(result.status).toBe(State.COMPLETED);
+    expect(reservationDeleteMany).toHaveBeenCalledWith({
+      where: { appointmentId: 'app-1' },
+    });
+    expect(closeAppointmentCallsInTx).toHaveBeenCalledWith(tx, 'app-1', now);
+    expect(recordConsultationEndedInTx).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        patientId: 'patient-1',
+        doctorProfileId: 'doc-prof-1',
+        appointmentId: 'app-1',
+        actorUserId: 'doc-user-1',
+        reason: State.COMPLETED,
+        now,
+      }),
+    );
+    expect(publishClosedCalls).toHaveBeenCalledWith(
+      [closedCall],
+      ['patient-1', 'doc-user-1'],
+    );
+    expect(publishAppointmentEnded).toHaveBeenCalledWith(
+      'app-1',
+      ['patient-1', 'doc-user-1'],
+      State.COMPLETED,
+    );
+    expect(publishConversationUpdate).toHaveBeenCalledWith(chatUpdate);
+  });
+
+  it('rejects patient completing an appointment and rejects completing pending appointments', async () => {
+    const confirmedVisit = {
+      ...baseAppointment,
+      status: State.CONFIRMED,
+      expiresAt: null,
+    };
+    appointmentFindUnique.mockResolvedValueOnce(confirmedVisit);
+    await expect(
+      service.updateAppointment('patient-1', 'app-1', {
+        status: State.COMPLETED,
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    appointmentFindUnique.mockResolvedValueOnce(baseAppointment);
+    appointmentFindUniqueOrThrow.mockResolvedValueOnce(baseAppointment);
+    await expect(
+      service.updateAppointment('doc-user-1', 'app-1', {
+        status: State.COMPLETED,
+      }),
+    ).rejects.toThrow(ConflictException);
   });
 });

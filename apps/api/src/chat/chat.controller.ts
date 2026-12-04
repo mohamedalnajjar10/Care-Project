@@ -100,6 +100,8 @@ export class ChatController {
   @ApiOperation({
     summary:
       'Request a short-lived pre-signed upload URL for a private attachment',
+    description:
+      'Send every response header with the PUT request. S3 uploads include a signed If-None-Match header to prevent replacing an existing object.',
   })
   presignAttachment(
     @CurrentUser() user: Actor,

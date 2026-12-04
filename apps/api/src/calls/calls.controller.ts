@@ -9,16 +9,28 @@ import {
   Post,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import {
+  ApiBearerAuth,
+  ApiExtraModels,
+  ApiOkResponse,
+  ApiOperation,
+  ApiTags,
+} from '@nestjs/swagger';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { CallsService } from './calls.service';
-import { StartCallDto } from './dto/calls.dto';
+import {
+  JoinCallResponseDto,
+  LiveKitCallCredentialsDto,
+  StartCallDto,
+  WebRtcCallCredentialsDto,
+} from './dto/calls.dto';
 
 type Actor = { id: string };
 
 @ApiTags('Calls')
 @ApiBearerAuth()
+@ApiExtraModels(WebRtcCallCredentialsDto, LiveKitCallCredentialsDto)
 @UseGuards(JwtAuthGuard)
 @Controller('calls')
 export class CallsController {
@@ -37,6 +49,7 @@ export class CallsController {
 
   @Post('appointments/:appointmentId/start')
   @HttpCode(HttpStatus.OK)
+  @ApiOkResponse({ type: JoinCallResponseDto })
   @ApiOperation({
     summary:
       'Start or resume an audio/video call within the confirmed visit window',
@@ -51,6 +64,7 @@ export class CallsController {
 
   @Post(':callId/join')
   @HttpCode(HttpStatus.OK)
+  @ApiOkResponse({ type: JoinCallResponseDto })
   @ApiOperation({ summary: 'Join a ringing or active call session' })
   joinCall(
     @CurrentUser() user: Actor,

@@ -5,6 +5,7 @@ import {
   Get,
   Param,
   ParseUUIDPipe,
+  Patch,
   Post,
   Put,
   Query,
@@ -28,7 +29,11 @@ import {
   extractUserId,
 } from 'src/common/interfaces/authenticated-request.interface';
 import { DoctorsService } from './doctors.service';
-import { CreateDoctorProfileDto } from './dto/create-doctor-profile.dto';
+import {
+  CreateDoctorProfileDto,
+  OwnDoctorProfileDto,
+  UpdateDoctorProfileDto,
+} from './dto/create-doctor-profile.dto';
 import { DoctorDetailDto } from './dto/doctor-detail.dto';
 import { SearchDoctorsDto } from './dto/search-doctors.dto';
 
@@ -48,6 +53,29 @@ export class DoctorsController {
     @Body() dto: CreateDoctorProfileDto,
   ) {
     return this.doctorsService.createProfileForDoctor(extractUserId(req), dto);
+  }
+
+  @Get('me')
+  @UseGuards(RolesGuard)
+  @Roles(Role.DOCTOR)
+  @ApiOperation({ summary: 'Read the current doctor’s professional profile' })
+  @ApiOkResponse({ type: OwnDoctorProfileDto })
+  @ApiNotFoundResponse({ description: 'The current doctor has no profile' })
+  getMyProfile(@CurrentUser() user: { id: string }) {
+    return this.doctorsService.getOwnProfile(user.id);
+  }
+
+  @Patch('profile')
+  @UseGuards(RolesGuard)
+  @Roles(Role.DOCTOR)
+  @ApiOperation({ summary: 'Update the current doctor’s professional profile' })
+  @ApiOkResponse({ type: OwnDoctorProfileDto })
+  @ApiNotFoundResponse({ description: 'The current doctor has no profile' })
+  updateMyProfile(
+    @CurrentUser() user: { id: string },
+    @Body() dto: UpdateDoctorProfileDto,
+  ) {
+    return this.doctorsService.updateOwnProfile(user.id, dto);
   }
 
   @Get('search')

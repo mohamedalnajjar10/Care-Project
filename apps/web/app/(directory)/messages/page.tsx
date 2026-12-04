@@ -28,12 +28,17 @@ export default async function MessagesPage({
     uuidPattern.test(params.conversationId)
       ? params.conversationId
       : undefined;
+  const patientId =
+    typeof params.patientId === 'string' && uuidPattern.test(params.patientId)
+      ? params.patientId
+      : undefined;
 
   return (
     <ChatWorkspace
       currentUserId={profile?.id}
       initialDoctorProfileId={doctorProfileId}
       initialConversationId={conversationId}
+      initialPatientId={patientId}
     />
   );
 }

@@ -165,19 +165,7 @@ export class PaymentsService {
 
   @Cron('15 * * * * *', { waitForCompletion: true })
   async processSandboxRefunds() {
-    const [{ acquired }] = await this.prisma.$queryRaw<
-      { acquired: bigint | number | null }[]
-    >`SELECT GET_LOCK(CONCAT(DATABASE(), ':cure-sandbox-refunds'), 0) AS acquired`;
-    if (Number(acquired) !== 1) return;
-    try {
-      await this.runSandboxRefundBatch();
-    } finally {
-      await this.prisma
-        .$queryRaw`SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':cure-sandbox-refunds'))`;
-    }
-  }
-
-  private async runSandboxRefundBatch() {
+    // Stripe submission uses a stable provider idempotency key and conditional state updates.
     const pending = await this.prisma.payment.findMany({
       where: {
         paymentMethod: PaymentMethod.VISA_CARD,

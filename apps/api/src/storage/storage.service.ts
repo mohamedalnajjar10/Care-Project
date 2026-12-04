@@ -205,7 +205,7 @@ export class StorageService {
       return {
         url: this.presignS3('PUT', objectKey, PRESIGN_TTL_SECONDS, mimeType),
         method: 'PUT',
-        headers: { 'Content-Type': mimeType },
+        headers: { 'Content-Type': mimeType, 'If-None-Match': '*' },
         expiresInSeconds: PRESIGN_TTL_SECONDS,
       };
     }
@@ -325,7 +325,9 @@ export class StorageService {
     const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
     const dateStamp = amzDate.slice(0, 8);
     const scope = `${dateStamp}/${region}/s3/aws4_request`;
-    const signedHeaders = contentType ? 'content-type;host' : 'host';
+    const signedHeaders = contentType
+      ? 'content-type;host;if-none-match'
+      : 'host';
     const query = new URLSearchParams({
       'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
       'X-Amz-Credential': `${accessKeyId}/${scope}`,
@@ -338,7 +340,7 @@ export class StorageService {
       .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`)
       .join('&');
     const canonicalHeaders = contentType
-      ? `content-type:${contentType}\nhost:${base.host}\n`
+      ? `content-type:${contentType}\nhost:${base.host}\nif-none-match:*\n`
       : `host:${base.host}\n`;
     const canonicalRequest = [
       method,

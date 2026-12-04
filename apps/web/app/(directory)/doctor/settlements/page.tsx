@@ -1,19 +1,25 @@
 import type { Metadata } from 'next';
-import { redirect } from 'next/navigation';
-import { DoctorSettlements } from '../../../../components/doctor-settlements';
 import {
-  accessToken,
-  refreshToken,
-  sessionRole,
-} from '../../../../lib/server-api';
+  DashboardWorkspace,
+  WorkspaceDenied,
+} from '../../../../components/dashboard-workspace';
+import { DoctorSettlements } from '../../../../components/doctor-settlements';
+import { workspaceAccess } from '../../../../lib/dashboard-server';
 
-export const metadata: Metadata = { title: 'Doctor settlements' };
+export const metadata: Metadata = { title: 'Monthly settlements' };
+const path = '/doctor/settlements';
 
 export default async function DoctorSettlementsPage() {
-  if (!(await accessToken()) && !(await refreshToken())) {
-    redirect('/sign-in?next=%2Fdoctor%2Fsettlements');
-  }
-  const role = await sessionRole();
-  const restricted = role !== undefined && role !== 'DOCTOR';
-  return <DoctorSettlements restricted={restricted} />;
+  const access = await workspaceAccess('DOCTOR', path);
+  if ('status' in access)
+    return <WorkspaceDenied role="doctor" status={access.status} />;
+  return (
+    <DashboardWorkspace
+      role="doctor"
+      current={path}
+      title="Monthly settlements"
+    >
+      <DoctorSettlements restricted={false} />
+    </DashboardWorkspace>
+  );
 }

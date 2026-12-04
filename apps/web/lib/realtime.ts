@@ -1,7 +1,7 @@
 'use client';
 
 import { io, type Socket } from 'socket.io-client';
-import { readResponse } from './client-api';
+import { protectedRequest } from './client-api';
 
 interface WsTicketPayload {
   ticket: string;
@@ -12,12 +12,10 @@ interface WsTicketPayload {
 export async function fetchWsTicket(
   signal?: AbortSignal,
 ): Promise<WsTicketPayload> {
-  const response = await fetch('/api/realtime/ticket', {
+  return protectedRequest<WsTicketPayload>('/api/realtime/ticket', {
     method: 'POST',
     signal,
-    cache: 'no-store',
   });
-  return readResponse<WsTicketPayload>(response);
 }
 
 export async function connectNamespaceSocket(

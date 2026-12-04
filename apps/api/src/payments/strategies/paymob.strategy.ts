@@ -1,10 +1,12 @@
 import {
   BadRequestException,
   Injectable,
+  Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readPaymobSettings } from '../paymob-configuration';
 
 export class PaymobRejectedException extends ServiceUnavailableException {
   constructor() {
@@ -14,6 +16,7 @@ export class PaymobRejectedException extends ServiceUnavailableException {
 
 const apiOrigin = 'https://accept.paymob.com';
 const checkoutOrigin = 'https://eg.checkout.paymob.com';
+const ignorableWebhookTypes = new Set(['TOKEN', 'DELIVERY_STATUS']);
 
 const signedFields = [
   'amount_cents',
@@ -47,6 +50,7 @@ function object(value: unknown): Record<string, unknown> {
 type TransactionData = {
   id: string;
   orderId: string;
+  merchantOrderId?: string;
   amount: number;
   currency: string;
   integrationId: number;
@@ -59,7 +63,7 @@ type TransactionData = {
   isRefund: boolean;
 };
 
-function transaction(value: unknown): TransactionData {
+function transaction(value: unknown, fromInquiry = false): TransactionData {
   const data = object(value);
   const id = data.id;
   const order = object(data.order);
@@ -91,6 +95,13 @@ function transaction(value: unknown): TransactionData {
   return {
     id: String(id),
     orderId: String(orderId),
+    ...(fromInquiry &&
+    typeof order.merchant_order_id === 'string' &&
+    /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(
+      order.merchant_order_id,
+    )
+      ? { merchantOrderId: order.merchant_order_id }
+      : {}),
     amount,
     currency: data.currency,
     integrationId,
@@ -115,60 +126,70 @@ function transaction(value: unknown): TransactionData {
 
 @Injectable()
 export class PaymobStrategy {
+  private readonly logger = new Logger(PaymobStrategy.name);
+
   constructor(private readonly config: ConfigService) {}
 
+  isConfigured(): boolean {
+    if (this.config.get('PAYMENTS_PAYMOB') !== 'true') return false;
+    try {
+      readPaymobSettings((key) => this.config.get<unknown>(key));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   assertConfigured() {
-    const secret = this.config.get<string>('PAYMOB_SECRET_KEY');
-    const publicKey = this.config.get<string>('PAYMOB_PUBLIC_KEY');
-    const hmac = this.config.get<string>('PAYMOB_HMAC_SECRET');
-    const apiKey = this.config.get<string>('PAYMOB_API_KEY');
-    const integrationId = Number(this.config.get('PAYMOB_INTEGRATION_ID'));
-    const callback = URL.parse(
-      this.config.get<string>('PAYMOB_WEBHOOK_URL', ''),
-    );
-    const frontend = URL.parse(this.config.get<string>('FRONTEND_URL', ''));
-    const production = this.config.get('NODE_ENV') === 'production';
-    const keyType = production ? /(?:^|_)sk_?live_/ : /(?:^|_)sk_?test_/;
-    if (
-      this.config.get('PAYMENTS_PAYMOB') !== 'true' ||
-      !secret ||
-      !keyType.test(secret) ||
-      !publicKey ||
-      !hmac ||
-      !apiKey ||
-      !Number.isSafeInteger(integrationId) ||
-      integrationId < 1 ||
-      callback?.protocol !== 'https:' ||
-      !frontend ||
-      (production && frontend.protocol !== 'https:')
-    ) {
+    if (this.config.get('PAYMENTS_PAYMOB') !== 'true') {
       throw new ServiceUnavailableException('Paymob checkout is unavailable.');
     }
-    return {
-      secret,
-      publicKey,
-      hmac,
-      apiKey,
-      integrationId,
-      callback,
-      frontend,
-    };
+    try {
+      return readPaymobSettings((key) => this.config.get<unknown>(key));
+    } catch {
+      throw new ServiceUnavailableException('Paymob checkout is unavailable.');
+    }
+  }
+
+  private apiBaseUrl(): string {
+    return this.config.get('NODE_ENV') === 'production'
+      ? apiOrigin
+      : this.config.get<string>('PAYMOB_API_URL') || apiOrigin;
   }
 
   private async request(path: string, init: RequestInit): Promise<unknown> {
-    const baseUrl =
-      this.config.get('NODE_ENV') === 'production'
-        ? apiOrigin
-        : this.config.get<string>('PAYMOB_API_URL') || apiOrigin;
-    const response = await fetch(new URL(path, baseUrl), {
+    const response = await fetch(new URL(path, this.apiBaseUrl()), {
       ...init,
       redirect: 'error',
       signal: AbortSignal.timeout(8_000),
     });
     if (!response.ok) {
-      throw new PaymobRejectedException();
+      if (
+        path === '/v1/intention/' &&
+        [400, 401, 403, 422].includes(response.status)
+      ) {
+        throw new PaymobRejectedException();
+      }
+      throw new ServiceUnavailableException(
+        'Paymob did not confirm the request.',
+      );
     }
     return response.json() as Promise<unknown>;
+  }
+
+  private async authenticate(): Promise<string> {
+    const { apiKey } = this.assertConfigured();
+    const auth = object(
+      await this.request('/api/auth/tokens', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ api_key: apiKey }),
+      }),
+    );
+    if (typeof auth.token !== 'string' || !auth.token) {
+      throw new ServiceUnavailableException('Paymob inquiry is unavailable.');
+    }
+    return auth.token;
   }
 
   async createCheckout(input: {
@@ -225,34 +246,74 @@ export class PaymobStrategy {
     return { orderId: String(orderId), checkoutUrl: checkout.href };
   }
 
-  verifyCallback(payload: unknown, signature: unknown): TransactionData {
+  verifyCallback(payload: unknown, signature: unknown): TransactionData | null {
     const settings = this.assertConfigured();
     const outer = object(payload);
-    const data = object(outer.obj);
+    if (
+      typeof outer.type === 'string' &&
+      ignorableWebhookTypes.has(outer.type)
+    ) {
+      this.logger.log({
+        event: 'paymob_webhook_ignored',
+        type: outer.type,
+      });
+      return null;
+    }
+
+    const rawHmac =
+      typeof signature === 'string' && signature.trim()
+        ? signature.trim()
+        : typeof outer.hmac === 'string' && outer.hmac.trim()
+          ? outer.hmac.trim()
+          : undefined;
+    const data =
+      outer.obj && typeof outer.obj === 'object' && !Array.isArray(outer.obj)
+        ? object(outer.obj)
+        : object(outer.transaction);
+
     if (
       outer.type !== 'TRANSACTION' ||
-      typeof signature !== 'string' ||
-      !/^[a-f0-9]{128}$/i.test(signature)
+      !rawHmac ||
+      !/^[a-f0-9]{128}$/i.test(rawHmac) ||
+      !Object.keys(data).length
     ) {
+      this.logger.warn({
+        event: 'paymob_webhook_rejected',
+        reason: 'envelope_or_signature_format',
+        type: typeof outer.type === 'string' ? outer.type : null,
+        hasQueryHmac: typeof signature === 'string' && signature.length > 0,
+        hasBodyHmac: typeof outer.hmac === 'string' && outer.hmac.length > 0,
+        hasObj: Boolean(outer.obj),
+        hasTransaction: Boolean(outer.transaction),
+      });
       throw new BadRequestException('Invalid Paymob callback signature.');
     }
 
     const fields = signedFields.map((name) => {
       const [base, leaf] = name.split('.');
       const value = leaf ? object(data[base])[leaf] : data[base];
-      if (value === null) return '';
+      if (value === null || value === undefined) return '';
       if (
         typeof value === 'string' ||
         typeof value === 'number' ||
         typeof value === 'boolean'
       )
         return String(value);
+      this.logger.warn({
+        event: 'paymob_webhook_rejected',
+        reason: 'unexpected_signed_field_type',
+        field: name,
+      });
       throw new BadRequestException('Invalid Paymob callback payload.');
     });
     const expected = createHmac('sha512', settings.hmac)
       .update(fields.join(''))
       .digest();
-    if (!timingSafeEqual(expected, Buffer.from(signature, 'hex'))) {
+    if (!timingSafeEqual(expected, Buffer.from(rawHmac, 'hex'))) {
+      this.logger.warn({
+        event: 'paymob_webhook_rejected',
+        reason: 'hmac_mismatch',
+      });
       throw new BadRequestException('Invalid Paymob callback signature.');
     }
     return transaction(data);
@@ -275,23 +336,40 @@ export class PaymobStrategy {
   }
 
   async readTransaction(id: string): Promise<TransactionData> {
-    const { apiKey } = this.assertConfigured();
-    const auth = object(
-      await this.request('/api/auth/tokens', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ api_key: apiKey }),
-      }),
-    );
-    if (typeof auth.token !== 'string' || !auth.token) {
-      throw new ServiceUnavailableException('Paymob inquiry is unavailable.');
-    }
+    const token = await this.authenticate();
     const result = await this.request(
       `/api/acceptance/transactions/${encodeURIComponent(id)}`,
       {
-        headers: { authorization: `Bearer ${auth.token}` },
+        headers: { authorization: `Bearer ${token}` },
       },
     );
-    return transaction(result);
+    return transaction(result, true);
+  }
+
+  async readOrderTransaction(orderId: string): Promise<TransactionData | null> {
+    const numericOrderId = Number(orderId);
+    if (!Number.isSafeInteger(numericOrderId) || numericOrderId < 1) {
+      return null;
+    }
+    const token = await this.authenticate();
+    const response = await fetch(
+      new URL('/api/ecommerce/orders/transaction_inquiry', this.apiBaseUrl()),
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ order_id: numericOrderId }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(8_000),
+      },
+    );
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      throw new ServiceUnavailableException('Paymob inquiry is unavailable.');
+    }
+    const payload = (await response.json()) as unknown;
+    return transaction(payload, true);
   }
 }

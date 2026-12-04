@@ -19,6 +19,7 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { CallsBroker } from './calls.broker';
+import { buildWebRtcIceServers } from './ice-servers';
 
 export const CALL_EARLY_WINDOW_MS = 5 * 60_000;
 export const CALL_DURATION_WINDOW_MS = 30 * 60_000;
@@ -77,8 +78,9 @@ export class CallsService {
   private async verifyAppointmentContext(
     appointmentId: string,
     userId: string,
+    tx: Prisma.TransactionClient = this.prisma,
   ) {
-    const appointment = await this.prisma.appointment.findFirst({
+    const appointment = await tx.appointment.findFirst({
       where: {
         id: appointmentId,
         OR: [{ patientId: userId }, { doctorProfile: { userId } }],
@@ -89,7 +91,10 @@ export class CallsService {
         doctorProfileId: true,
         appointmentDate: true,
         status: true,
-        doctorProfile: { select: { userId: true } },
+        patient: { select: { fullName: true } },
+        doctorProfile: {
+          select: { userId: true, user: { select: { fullName: true } } },
+        },
         payment: { select: { status: true } },
       },
     });
@@ -97,7 +102,7 @@ export class CallsService {
       throw new NotFoundException('Appointment not found.');
     }
 
-    const now = await this.dbNow();
+    const now = await this.dbNow(tx);
     const windowStart = new Date(
       appointment.appointmentDate.getTime() - CALL_EARLY_WINDOW_MS,
     );
@@ -108,11 +113,18 @@ export class CallsService {
     const confirmed =
       appointment.status === AppointmentStatus.CONFIRMED ||
       appointment.status === AppointmentStatus.RESCHEDULED;
-    const inWindow = now >= windowStart && now <= windowEnd;
+    const inactive =
+      appointment.status === AppointmentStatus.CANCELLED ||
+      appointment.status === AppointmentStatus.COMPLETED;
+    const inWindow = now >= windowStart && now < windowEnd;
     const recipientId =
       appointment.patientId === userId
         ? appointment.doctorProfile.userId
         : appointment.patientId;
+    const peerName =
+      appointment.patientId === userId
+        ? (appointment.doctorProfile.user?.fullName ?? null)
+        : (appointment.patient?.fullName ?? null);
 
     return {
       appointment,
@@ -121,16 +133,23 @@ export class CallsService {
       windowEnd,
       paid,
       confirmed,
+      inactive,
       inWindow,
       recipientId,
+      peerName,
     };
   }
 
-  private mintCredentials(roomName: string, userId: string, expiresAt: Date) {
-    const nowSec = Math.floor(Date.now() / 1000);
-    const expSec = Math.max(
-      nowSec + 60,
-      Math.floor(expiresAt.getTime() / 1000),
+  private mintCredentials(
+    roomName: string,
+    userId: string,
+    expiresAt: Date,
+    now: Date,
+  ) {
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const expSec = Math.min(
+      Math.ceil(expiresAt.getTime() / 1000),
+      nowSec + 3600,
     );
     const provider = this.config.get<string>('CALLS_PROVIDER', 'webrtc');
     if (provider === 'livekit') {
@@ -156,33 +175,26 @@ export class CallsService {
         provider: 'livekit' as const,
         url,
         roomName,
+        expiresAt: new Date(expSec * 1000).toISOString(),
         token,
       };
     }
 
-    let iceServers: { urls: string | string[] }[] = [
-      { urls: 'stun:stun.l.google.com:19302' },
-    ];
-    const customIce = this.config.get<string>('CALLS_ICE_SERVERS_JSON');
-    if (customIce) {
-      try {
-        const parsed = JSON.parse(customIce) as unknown;
-        if (Array.isArray(parsed)) {
-          iceServers = parsed as { urls: string | string[] }[];
-        }
-      } catch {
-        this.logger.warn('Ignoring invalid CALLS_ICE_SERVERS_JSON value.');
-      }
-    }
-    const secret =
-      this.config.get<string>('JWT_ACCESS_SECRET') || 'local-call-secret';
-    const token = signHs256Jwt({ sub: userId, roomName, exp: expSec }, secret);
+    const { iceServers, turnConfigured } = buildWebRtcIceServers({
+      iceServersJson: this.config.get<string>('CALLS_ICE_SERVERS_JSON'),
+      turnUrls: this.config.get<string>('CALLS_TURN_URLS'),
+      turnSecret: this.config.get<string>('CALLS_TURN_SECRET'),
+      userId,
+      expSec,
+      onWarning: (msg) => this.logger.warn(msg),
+    });
     return {
       provider: 'webrtc' as const,
       signalNamespace: '/calls',
       roomName,
       iceServers,
-      token,
+      turnConfigured,
+      expiresAt: new Date(expSec * 1000).toISOString(),
     };
   }
 
@@ -194,8 +206,14 @@ export class CallsService {
       select: callSessionSelect,
     });
     const eligible = context.paid && context.confirmed && context.inWindow;
-    const reason =
-      !context.paid || !context.confirmed
+    const obsoleteRoom =
+      latest &&
+      (latest.status === CallStatus.RINGING ||
+        latest.status === CallStatus.ACTIVE) &&
+      (!eligible || latest.expiresAt.getTime() !== context.windowEnd.getTime());
+    const reason = context.inactive
+      ? 'CALL_APPOINTMENT_ENDED'
+      : !context.paid || !context.confirmed
         ? 'CALL_PAYMENT_REQUIRED'
         : !context.inWindow
           ? 'CALL_WINDOW_CLOSED'
@@ -204,31 +222,52 @@ export class CallsService {
     return {
       eligible,
       reason,
+      appointmentStatus: context.appointment.status,
       windowStart: context.windowStart,
       windowEnd: context.windowEnd,
-      session: latest,
+      peerName: context.peerName,
+      session: obsoleteRoom ? null : latest,
     };
   }
 
   async startCall(userId: string, appointmentId: string, callType: CallType) {
-    const context = await this.verifyAppointmentContext(appointmentId, userId);
-    if (!context.paid || !context.confirmed) {
-      throw new ConflictException({
-        code: 'CALL_PAYMENT_REQUIRED',
-        message:
-          'Calls are available only for confirmed and paid appointments.',
-      });
-    }
-    if (!context.inWindow) {
-      throw new ConflictException({
-        code: 'CALL_WINDOW_CLOSED',
-        message:
-          'Calls open 5 minutes before the appointment and close 30 minutes after start.',
-      });
-    }
-
-    const { session, created } = await this.prisma.$transaction(
+    const { session, created, context } = await this.prisma.$transaction(
       async (tx) => {
+        await this.lockAppointment(tx, appointmentId);
+        const context = await this.verifyAppointmentContext(
+          appointmentId,
+          userId,
+          tx,
+        );
+        if (context.inactive) {
+          throw new ConflictException({
+            code: 'CALL_APPOINTMENT_ENDED',
+            message:
+              'Calls are closed because this appointment is completed or cancelled.',
+          });
+        }
+        if (!context.paid || !context.confirmed) {
+          throw new ConflictException({
+            code: 'CALL_PAYMENT_REQUIRED',
+            message:
+              'Calls are available only for confirmed and paid appointments.',
+          });
+        }
+        if (!context.inWindow) {
+          throw new ConflictException({
+            code: 'CALL_WINDOW_CLOSED',
+            message:
+              'Calls open 5 minutes before the appointment and close 30 minutes after start.',
+          });
+        }
+        await tx.callSession.updateMany({
+          where: {
+            appointmentId,
+            status: { in: [CallStatus.RINGING, CallStatus.ACTIVE] },
+            expiresAt: { not: context.windowEnd },
+          },
+          data: { status: CallStatus.ENDED, endedAt: context.now },
+        });
         const existing = await tx.callSession.findFirst({
           where: {
             appointmentId,
@@ -238,7 +277,7 @@ export class CallsService {
           select: callSessionSelect,
         });
         if (existing) {
-          return { session: existing, created: false };
+          return { session: existing, created: false, context };
         }
         const conversation = await tx.conversation.findUnique({
           where: {
@@ -261,7 +300,7 @@ export class CallsService {
           },
           select: callSessionSelect,
         });
-        return { session: createdSession, created: true };
+        return { session: createdSession, created: true, context };
       },
       {
         isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
@@ -295,12 +334,17 @@ export class CallsService {
         session.roomName,
         userId,
         session.expiresAt,
+        context.now,
       ),
     };
   }
 
-  async verifyCallParticipant(callId: string, userId: string) {
-    const session = await this.prisma.callSession.findFirst({
+  async verifyCallParticipant(
+    callId: string,
+    userId: string,
+    tx: Prisma.TransactionClient = this.prisma,
+  ) {
+    const session = await tx.callSession.findFirst({
       where: {
         id: callId,
         appointment: {
@@ -325,38 +369,80 @@ export class CallsService {
     return { session, recipientId };
   }
 
-  async joinCall(userId: string, callId: string) {
+  private async lockAppointment(tx: Prisma.TransactionClient, id: string) {
+    await tx.$queryRaw`SELECT id FROM Appointment WHERE id = ${id} FOR UPDATE`;
+  }
+
+  async verifyOpenCallParticipant(
+    callId: string,
+    userId: string,
+    tx: Prisma.TransactionClient = this.prisma,
+  ) {
     const { session, recipientId } = await this.verifyCallParticipant(
       callId,
       userId,
+      tx,
     );
-    const now = await this.dbNow();
+    const context = await this.verifyAppointmentContext(
+      session.appointmentId,
+      userId,
+      tx,
+    );
     if (
       session.status === CallStatus.ENDED ||
       session.status === CallStatus.MISSED ||
-      session.expiresAt <= now
+      session.expiresAt <= context.now ||
+      session.expiresAt.getTime() !== context.windowEnd.getTime() ||
+      !context.confirmed ||
+      !context.paid ||
+      !context.inWindow
     ) {
       throw new ConflictException({
         code: 'CALL_ENDED',
         message: 'This call session has already ended.',
       });
     }
+    return { session, recipientId, now: context.now };
+  }
 
-    const updated =
-      session.status === CallStatus.RINGING
-        ? await this.prisma.callSession.update({
-            where: { id: session.id },
+  async joinCall(userId: string, callId: string) {
+    const { session: initial } = await this.verifyCallParticipant(
+      callId,
+      userId,
+    );
+    const { updated, recipientId, now, activated } =
+      await this.prisma.$transaction(
+        async (tx) => {
+          await this.lockAppointment(tx, initial.appointmentId);
+          const { recipientId, now } = await this.verifyOpenCallParticipant(
+            callId,
+            userId,
+            tx,
+          );
+          const activated = await tx.callSession.updateMany({
+            where: { id: callId, status: CallStatus.RINGING },
             data: { status: CallStatus.ACTIVE, startedAt: now },
-            select: callSessionSelect,
-          })
-        : await this.prisma.callSession.findUniqueOrThrow({
-            where: { id: session.id },
+          });
+          const updated = await tx.callSession.findUniqueOrThrow({
+            where: { id: callId },
             select: callSessionSelect,
           });
-
-    if (session.status === CallStatus.RINGING) {
-      this.broker.emitCallState(callId, recipientId, updated);
-    }
+          if (updated.status !== CallStatus.ACTIVE) {
+            throw new ConflictException({
+              code: 'CALL_ENDED',
+              message: 'This call session has already ended.',
+            });
+          }
+          return {
+            updated,
+            recipientId,
+            now,
+            activated: activated.count === 1,
+          };
+        },
+        { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+      );
+    if (activated) this.broker.emitCallState(callId, recipientId, updated);
 
     return {
       session: updated,
@@ -364,11 +450,68 @@ export class CallsService {
         updated.roomName,
         userId,
         updated.expiresAt,
+        now,
       ),
     };
   }
 
-  async endCall(userId: string, callId: string) {
+  async closeAppointmentCallsInTx(
+    tx: Prisma.TransactionClient,
+    appointmentId: string,
+    now: Date,
+  ) {
+    const where = {
+      appointmentId,
+      status: { in: [CallStatus.RINGING, CallStatus.ACTIVE] },
+    };
+    const sessions = await tx.callSession.findMany({
+      where,
+      select: { id: true },
+    });
+    const closed: Prisma.CallSessionGetPayload<{
+      select: typeof callSessionSelect;
+    }>[] = [];
+    for (const { id } of sessions) {
+      const result = await tx.callSession.updateMany({
+        where: { ...where, id },
+        data: { status: CallStatus.ENDED, endedAt: now },
+      });
+      if (result.count) {
+        closed.push(
+          await tx.callSession.findUniqueOrThrow({
+            where: { id },
+            select: callSessionSelect,
+          }),
+        );
+      }
+    }
+    return closed;
+  }
+
+  publishClosedCalls(
+    sessions: Prisma.CallSessionGetPayload<{
+      select: typeof callSessionSelect;
+    }>[],
+    participants: string[],
+  ) {
+    for (const session of sessions)
+      this.broker.emitCallState(session.id, participants, session);
+  }
+
+  publishAppointmentEnded(
+    appointmentId: string,
+    participants: string[],
+    status: AppointmentStatus,
+  ) {
+    this.broker.emitAppointmentEnded(appointmentId, participants, status);
+  }
+
+  async endCall(
+    userId: string,
+    callId: string,
+  ): Promise<
+    Prisma.CallSessionGetPayload<{ select: typeof callSessionSelect }>
+  > {
     const { session, recipientId } = await this.verifyCallParticipant(
       callId,
       userId,
@@ -389,9 +532,13 @@ export class CallsService {
       session.status === CallStatus.RINGING
         ? CallStatus.MISSED
         : CallStatus.ENDED;
-    const updated = await this.prisma.callSession.update({
-      where: { id: session.id },
+    const result = await this.prisma.callSession.updateMany({
+      where: { id: session.id, status: session.status },
       data: { status: nextStatus, endedAt: now },
+    });
+    if (!result.count) return this.endCall(userId, callId);
+    const updated = await this.prisma.callSession.findUniqueOrThrow({
+      where: { id: session.id },
       select: callSessionSelect,
     });
     this.broker.emitCallState(callId, recipientId, updated);
@@ -400,23 +547,61 @@ export class CallsService {
 
   @Cron('30 * * * * *', { waitForCompletion: true })
   async expireStaleCalls() {
-    const [{ acquired }] = await this.prisma.$queryRaw<
-      { acquired: bigint | number | null }[]
-    >`SELECT GET_LOCK(CONCAT(DATABASE(), ':cure-call-timeout'), 0) AS acquired`;
-    if (Number(acquired) !== 1) return;
-    try {
-      const now = await this.dbNow();
-      await this.prisma.callSession.updateMany({
-        where: { status: CallStatus.RINGING, expiresAt: { lte: now } },
-        data: { status: CallStatus.MISSED, endedAt: now },
-      });
-      await this.prisma.callSession.updateMany({
-        where: { status: CallStatus.ACTIVE, expiresAt: { lte: now } },
-        data: { status: CallStatus.ENDED, endedAt: now },
-      });
-    } finally {
-      await this.prisma
-        .$queryRaw`SELECT RELEASE_LOCK(CONCAT(DATABASE(), ':cure-call-timeout'))`;
+    const ended = await this.prisma.$transaction(
+      async (tx) => {
+        const now = await this.dbNow(tx);
+        const rows = await tx.$queryRaw<{ id: string }[]>`
+        SELECT id FROM CallSession
+        WHERE status IN ('RINGING', 'ACTIVE') AND expiresAt <= ${now}
+        ORDER BY expiresAt, id
+        LIMIT 100 FOR UPDATE SKIP LOCKED
+      `;
+        if (!rows.length) return [];
+        const calls = await tx.callSession.findMany({
+          where: { id: { in: rows.map(({ id }) => id) } },
+          select: {
+            id: true,
+            status: true,
+            appointment: {
+              select: {
+                patientId: true,
+                doctorProfile: { select: { userId: true } },
+              },
+            },
+          },
+        });
+        const updates: {
+          session: Prisma.CallSessionGetPayload<{
+            select: typeof callSessionSelect;
+          }>;
+          recipients: string[];
+        }[] = [];
+        for (const { appointment, id, status } of calls) {
+          const session = await tx.callSession.update({
+            where: { id },
+            data: {
+              status:
+                status === CallStatus.RINGING
+                  ? CallStatus.MISSED
+                  : CallStatus.ENDED,
+              endedAt: now,
+            },
+            select: callSessionSelect,
+          });
+          updates.push({
+            session,
+            recipients: [
+              appointment.patientId,
+              appointment.doctorProfile.userId,
+            ],
+          });
+        }
+        return updates;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
+    for (const { session, recipients } of ended) {
+      this.broker.emitCallState(session.id, recipients, session);
     }
   }
 }

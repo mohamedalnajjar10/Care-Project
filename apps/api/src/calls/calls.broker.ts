@@ -15,10 +15,24 @@ export class CallsBroker {
 
   emitCallState(
     callId: string,
-    recipientUserId: string,
+    recipients: string | string[],
     session: unknown,
   ): void {
-    this.server?.to(`call:${callId}`).emit('call:state', session);
-    this.server?.to(`user:${recipientUserId}`).emit('call:state', session);
+    const userIds = Array.isArray(recipients) ? recipients : [recipients];
+    this.server
+      ?.to([`call:${callId}`, ...userIds.map((id) => `user:${id}`)])
+      .emit('call:state', session);
+  }
+
+  emitAppointmentEnded(
+    appointmentId: string,
+    recipients: string[],
+    status: string,
+  ): void {
+    if (!this.server) return;
+    const rooms = [...new Set(recipients)].map((id) => `user:${id}`);
+    this.server
+      .to(rooms)
+      .emit('call:appointment-ended', { appointmentId, status });
   }
 }

@@ -1,7 +1,7 @@
 'use client';
 
 import { useId, useState, type FormEvent } from 'react';
-import { bookingRequest } from '../lib/booking';
+import { bookingRequest, type PaymobVerifyResult } from '../lib/booking';
 import {
   errorMessage,
   protectedRequest,
@@ -16,25 +16,63 @@ interface ProfileSnapshot {
 
 export function PaymobCheckoutControl({
   appointmentId,
-  label = 'Pay now',
+  label,
+  processing = false,
   onRefresh,
+  onVerified,
 }: {
   appointmentId: string;
   label?: string;
+  processing?: boolean;
   onRefresh?: () => void;
+  onVerified?: (result: PaymobVerifyResult) => void;
 }) {
   const nameId = useId();
   const emailId = useId();
   const [busy, setBusy] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+  const [statusNote, setStatusNote] = useState('');
   const [error, setError] = useState('');
   const [needsBilling, setNeedsBilling] = useState(false);
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
 
+  const buttonLabel = label ?? (processing ? 'Resume payment' : 'Pay now');
+
+  async function verifyPayment() {
+    if (busy || verifying) return;
+    setVerifying(true);
+    setError('');
+    setStatusNote('');
+    try {
+      const result = await bookingRequest<PaymobVerifyResult>('/verify-payment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ appointmentId }),
+      });
+      if (result.status === 'confirmed') {
+        onVerified?.(result);
+        onRefresh?.();
+      } else if (result.status === 'refund_pending') {
+        onVerified?.(result);
+        onRefresh?.();
+      } else if (result.status === 'failed') {
+        setError('Payment was declined or cancelled by Paymob. You can retry before the hold expires.');
+      } else {
+        setStatusNote('Payment has not been completed at Paymob yet. Resume checkout to finish paying.');
+      }
+    } catch (problem: unknown) {
+      setError(errorMessage(problem));
+    } finally {
+      setVerifying(false);
+    }
+  }
+
   async function startCheckout() {
-    if (busy) return;
+    if (busy || verifying) return;
     setBusy(true);
     setError('');
+    setStatusNote('');
     try {
       const response = await bookingRequest<{ checkoutUrl: string }>(
         `/${appointmentId}/payment`,
@@ -51,6 +89,11 @@ export function PaymobCheckoutControl({
       window.location.assign(parsed.toString());
     } catch (problem: unknown) {
       if (problem instanceof RequestError) {
+        if (problem.code === 'ALREADY_PAID') {
+          onVerified?.({ status: 'confirmed', appointmentId });
+          onRefresh?.();
+          return;
+        }
         if (problem.code === 'PAYMENT_BILLING_DETAILS_REQUIRED') {
           try {
             const profile =
@@ -76,7 +119,7 @@ export function PaymobCheckoutControl({
 
   async function saveBillingAndPay(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (busy) return;
+    if (busy || verifying) return;
     const trimmedName = fullName.trim();
     const trimmedEmail = email.trim();
     if (trimmedName.length < 2 || !trimmedEmail.includes('@')) {
@@ -85,6 +128,7 @@ export function PaymobCheckoutControl({
     }
     setBusy(true);
     setError('');
+    setStatusNote('');
     try {
       await protectedRequest('/api/profile', {
         method: 'PATCH',
@@ -109,6 +153,11 @@ export function PaymobCheckoutControl({
       }
       window.location.assign(parsed.toString());
     } catch (problem: unknown) {
+      if (problem instanceof RequestError && problem.code === 'ALREADY_PAID') {
+        onVerified?.({ status: 'confirmed', appointmentId });
+        onRefresh?.();
+        return;
+      }
       setError(errorMessage(problem));
     } finally {
       setBusy(false);
@@ -117,14 +166,31 @@ export function PaymobCheckoutControl({
 
   return (
     <div className="checkout-control">
-      <button
-        type="button"
-        className="button primary"
-        disabled={busy}
-        onClick={() => void startCheckout()}
-      >
-        {busy ? 'Opening checkout…' : label}
-      </button>
+      <div className="booking-actions">
+        <button
+          type="button"
+          className="button primary"
+          disabled={busy || verifying}
+          onClick={() => void startCheckout()}
+        >
+          {busy ? 'Opening checkout…' : buttonLabel}
+        </button>
+        {processing && (
+          <button
+            type="button"
+            className="button secondary"
+            disabled={busy || verifying}
+            onClick={() => void verifyPayment()}
+          >
+            {verifying ? 'Checking Paymob…' : 'Verify payment'}
+          </button>
+        )}
+      </div>
+      {statusNote && (
+        <p className="muted-note" role="status">
+          {statusNote}
+        </p>
+      )}
       {error && (
         <p className="field-error" role="alert">
           {error}

@@ -16,6 +16,7 @@ import {
 import { CareSearchIndexer } from '../search/indexes/care-search.indexer';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import type { UserListQueryDto } from './dto/user-list-query.dto';
 
 export const publicUserSelect = {
   id: true,
@@ -140,6 +141,7 @@ export class UsersService {
   async findAll(
     page: number = 1,
     limit: number = 10,
+    filters: Pick<UserListQueryDto, 'role' | 'activity' | 'search'> = {},
   ): Promise<{
     data: PublicUser[];
     total: number;
@@ -151,14 +153,27 @@ export class UsersService {
     const safeLimit =
       Number.isInteger(limit) && limit > 0 ? Math.min(limit, 100) : 10;
     const skip = (safePage - 1) * safeLimit;
+    const search = filters.search?.trim();
+    const where: Prisma.UserWhereInput = {
+      role: filters.role,
+      isActive: filters.activity ? filters.activity === 'active' : undefined,
+      OR: search
+        ? [
+            { fullName: { contains: search } },
+            { mobile: { contains: search } },
+            { email: { contains: search } },
+          ]
+        : undefined,
+    };
     const [data, total] = await Promise.all([
       this.prisma.user.findMany({
         skip,
         take: safeLimit,
-        orderBy: { createdAt: 'desc' },
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         select: publicUserSelect,
       }),
-      this.prisma.user.count(),
+      this.prisma.user.count({ where }),
     ]);
 
     return {
@@ -182,6 +197,9 @@ export class UsersService {
     }
 
     const isAdmin = currentUserRole === UserRole.ADMIN;
+    if (isAdmin && id === currentUserId && data.isActive === false) {
+      throw new BadRequestException('You cannot deactivate your own account.');
+    }
     if (
       !isAdmin &&
       (data.role !== undefined ||
@@ -198,7 +216,7 @@ export class UsersService {
         ? { fullName: data.fullName.trim() }
         : {}),
       ...(data.email !== undefined
-        ? { email: data.email.trim().toLowerCase() }
+        ? { email: data.email?.trim().toLowerCase() ?? null }
         : {}),
       ...(isAdmin && data.mobile !== undefined
         ? { mobile: data.mobile.trim() }
@@ -217,6 +235,25 @@ export class UsersService {
       });
       if (isAdmin && data.isActive === false) {
         this.notificationsGateway.disconnectUser(id);
+      }
+      if (
+        (updatedUser.role === UserRole.DOCTOR ||
+          user.role === UserRole.DOCTOR) &&
+        (data.fullName !== undefined ||
+          data.isActive !== undefined ||
+          data.role !== undefined)
+      ) {
+        try {
+          const profile = await this.prisma.doctorProfile.findUnique({
+            where: { userId: id },
+            select: { id: true },
+          });
+          if (profile) await this.searchIndexer.upsertDoctorProfile(profile.id);
+        } catch {
+          this.logger.warn(
+            'Doctor account search update could not be delivered.',
+          );
+        }
       }
       return updatedUser;
     } catch (error: unknown) {

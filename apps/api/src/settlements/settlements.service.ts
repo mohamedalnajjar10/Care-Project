@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
@@ -30,6 +31,7 @@ const settlementSelect = {
   periodYear: true,
   periodMonth: true,
   currency: true,
+  legacyMixedCurrency: true,
   grossMinor: true,
   refundedMinor: true,
   retainedMinor: true,
@@ -116,10 +118,11 @@ export class SettlementsService {
     for (let offset = 0; offset < 24; offset++) {
       const settlement = await tx.doctorSettlement.upsert({
         where: {
-          doctorProfileId_periodYear_periodMonth: {
+          doctorProfileId_periodYear_periodMonth_currency: {
             doctorProfileId,
             periodYear: year,
             periodMonth: month,
+            currency,
           },
         },
         create: {
@@ -405,6 +408,7 @@ export class SettlementsService {
         periodYear: year,
         periodMonth: month,
         status: SettlementStatus.DRAFT,
+        legacyMixedCurrency: false,
       },
       data: {
         status: SettlementStatus.APPROVED,
@@ -416,13 +420,38 @@ export class SettlementsService {
 
   async markPaid(settlementId: string, payoutReference: string) {
     const reference = payoutReference.trim();
+    if (reference.length < 3 || reference.length > 128) {
+      throw new BadRequestException(
+        'Payout reference must be between 3 and 128 characters.',
+      );
+    }
     return this.prisma.$transaction(
       async (tx) => {
         const existing = await tx.doctorSettlement.findUnique({
           where: { id: settlementId },
-          select: { id: true, status: true },
+          select: { id: true, status: true, legacyMixedCurrency: true },
         });
         if (!existing) throw new NotFoundException('Settlement not found.');
+        if (existing.status === SettlementStatus.PAID) {
+          const paid = await tx.doctorSettlement.findUniqueOrThrow({
+            where: { id: settlementId },
+            select: settlementSelect,
+          });
+          if (paid.payoutReference === reference)
+            return serializeSettlement(paid);
+          throw new ConflictException({
+            code: 'PAYOUT_REFERENCE_CONFLICT',
+            message:
+              'This settlement already has a different payout reference.',
+          });
+        }
+        if (existing.legacyMixedCurrency) {
+          throw new ConflictException({
+            code: 'SETTLEMENT_CURRENCY_RECONCILIATION_REQUIRED',
+            message:
+              'This historical settlement needs currency reconciliation.',
+          });
+        }
         if (existing.status !== SettlementStatus.APPROVED) {
           throw new ConflictException({
             code: 'SETTLEMENT_NOT_APPROVED',
@@ -431,7 +460,11 @@ export class SettlementsService {
         }
         const now = new Date();
         const updated = await tx.doctorSettlement.updateMany({
-          where: { id: settlementId, status: SettlementStatus.APPROVED },
+          where: {
+            id: settlementId,
+            status: SettlementStatus.APPROVED,
+            legacyMixedCurrency: false,
+          },
           data: {
             status: SettlementStatus.PAID,
             payoutReference: reference,
@@ -439,6 +472,16 @@ export class SettlementsService {
           },
         });
         if (updated.count !== 1) {
+          const current = await tx.doctorSettlement.findUniqueOrThrow({
+            where: { id: settlementId },
+            select: settlementSelect,
+          });
+          if (
+            current.status === SettlementStatus.PAID &&
+            current.payoutReference === reference
+          ) {
+            return serializeSettlement(current);
+          }
           throw new ConflictException({
             code: 'SETTLEMENT_CHANGED',
             message: 'Settlement status changed. Refresh and try again.',

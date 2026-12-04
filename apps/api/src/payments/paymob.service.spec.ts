@@ -19,19 +19,20 @@ describe('PaymobService', () => {
   const reservePaymobPayment = jest.fn();
   const recordPaymobCapture = jest.fn();
   const updateMany = jest.fn();
-  const update = jest.fn();
   const findUnique = jest.fn();
   const findMany = jest.fn();
-  const queryRaw = jest.fn();
+  const findFirst = jest.fn();
+  const paymentByOrder = jest.fn();
   const recordRefundInTx = jest.fn();
   const createCheckout = jest.fn();
   const verifyCallback = jest.fn();
   const refund = jest.fn();
   const readTransaction = jest.fn();
+  const readOrderTransaction = jest.fn();
+  const isConfigured = jest.fn(() => true);
   const mockPrisma = {
-    payment: { updateMany, update, findMany },
+    payment: { updateMany, findMany, findFirst, findUnique: paymentByOrder },
     user: { findUnique },
-    $queryRaw: queryRaw,
     $transaction: jest.fn((action: (tx: unknown) => Promise<unknown>) =>
       action({ payment: { updateMany } }),
     ),
@@ -43,18 +44,20 @@ describe('PaymobService', () => {
       recordPaymobCapture,
     } as unknown as AppointmentsService,
     {
+      isConfigured,
       assertConfigured: () => ({ integrationId: 123 }),
       createCheckout,
       verifyCallback,
       refund,
       readTransaction,
+      readOrderTransaction,
     } as unknown as PaymobStrategy,
     { recordRefundInTx } as never,
   );
 
   beforeEach(() => {
     jest.resetAllMocks();
-    queryRaw.mockResolvedValue([{ acquired: 1 }]);
+    isConfigured.mockReturnValue(true);
     updateMany.mockResolvedValue({ count: 1 });
     mockPrisma.$transaction.mockImplementation(
       (action: (tx: unknown) => Promise<unknown>) =>
@@ -139,10 +142,60 @@ describe('PaymobService', () => {
     expect(recordPaymobCapture).not.toHaveBeenCalled();
   });
 
-  it('skips refund processing when distributed lock is held by another replica', async () => {
-    queryRaw.mockResolvedValueOnce([{ acquired: 0 }]);
-    await service.processRefunds();
-    expect(findMany).not.toHaveBeenCalled();
+  it('binds an unknown order only to the merchant reference confirmed by provider inquiry', async () => {
+    const callback = {
+      id: '50',
+      orderId: '20',
+      integrationId: 123,
+      currency: 'EGP',
+      amount: 12550,
+      successful: true,
+      pending: false,
+      isCapture: true,
+      hasParent: false,
+    };
+    verifyCallback.mockReturnValue({
+      ...callback,
+      merchantOrderId: 'untrusted',
+    });
+    paymentByOrder.mockResolvedValue(null);
+    readTransaction.mockResolvedValue({
+      ...callback,
+      merchantOrderId: 'verified-payment',
+    });
+    await service.receiveCallback({}, 'signature');
+    expect(recordPaymobCapture).toHaveBeenCalledWith({
+      orderId: '20',
+      transactionId: '50',
+      currency: 'EGP',
+      amountReceived: 12550,
+      verifiedPaymentId: 'verified-payment',
+    });
+  });
+
+  it('does not bind an order when inquiry disagrees with the signed callback', async () => {
+    const callback = {
+      id: '50',
+      orderId: '20',
+      integrationId: 123,
+      currency: 'EGP',
+      amount: 12550,
+      successful: true,
+      pending: false,
+      isCapture: true,
+      hasParent: false,
+    };
+    verifyCallback.mockReturnValue(callback);
+    paymentByOrder.mockResolvedValue(null);
+    readTransaction.mockResolvedValue({
+      ...callback,
+      orderId: 'different',
+      merchantOrderId: 'verified-payment',
+    });
+    await expect(service.receiveCallback({}, 'signature')).rejects.toThrow(
+      'could not be reconciled',
+    );
+    expect(recordPaymobCapture).not.toHaveBeenCalled();
   });
 
   it('reads the provider refund status before marking an unknown outcome as refunded', async () => {
@@ -221,6 +274,118 @@ describe('PaymobService', () => {
     expect(updateMany).toHaveBeenCalledWith({
       where: { id: 'payment', status: PaymentStatus.REFUND_PENDING },
       data: { status: PaymentStatus.REFUND_FAILED },
+    });
+  });
+
+  it('acknowledges ignored non-transaction callbacks without recording capture', async () => {
+    verifyCallback.mockReturnValue(null);
+    await expect(service.receiveCallback({}, undefined)).resolves.toEqual({
+      received: true,
+    });
+    expect(recordPaymobCapture).not.toHaveBeenCalled();
+  });
+
+  it('verifies a patient payment via Paymob inquiry and confirms capture', async () => {
+    findFirst.mockResolvedValue({
+      id: 'payment-1',
+      appointmentId: 'appt-1',
+      amount: new Prisma.Decimal('70.00'),
+      currency: 'EGP',
+      status: PaymentStatus.PROCESSING,
+      paymobOrderId: '668866088',
+      transactionId: null,
+      appointment: {
+        status: 'PENDING',
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    readTransaction.mockResolvedValue({
+      id: '586987170',
+      orderId: '668866088',
+      merchantOrderId: 'payment-1',
+      integrationId: 123,
+      currency: 'EGP',
+      amount: 7000,
+      successful: true,
+      pending: false,
+      isCapture: true,
+      hasParent: false,
+      isRefund: false,
+    });
+    paymentByOrder.mockResolvedValue({ status: PaymentStatus.COMPLETED });
+
+    await expect(
+      service.verifyPatientPayment('patient-1', { transactionId: '586987170' }),
+    ).resolves.toEqual({ status: 'confirmed', appointmentId: 'appt-1' });
+    expect(recordPaymobCapture).toHaveBeenCalledWith({
+      orderId: '668866088',
+      transactionId: '586987170',
+      currency: 'EGP',
+      amountReceived: 7000,
+      verifiedPaymentId: 'payment-1',
+    });
+  });
+
+  it('reconciles captured PROCESSING payments and closes stale unpaid ones in background batch', async () => {
+    findMany.mockResolvedValue([
+      {
+        id: 'pay-paid',
+        appointmentId: 'appt-paid',
+        amount: new Prisma.Decimal('70.00'),
+        currency: 'EGP',
+        status: PaymentStatus.PROCESSING,
+        paymobOrderId: '1001',
+        transactionId: null,
+        appointment: {
+          status: 'PENDING',
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      },
+      {
+        id: 'pay-expired',
+        appointmentId: 'appt-expired',
+        amount: new Prisma.Decimal('45.00'),
+        currency: 'EGP',
+        status: PaymentStatus.PROCESSING,
+        paymobOrderId: '1002',
+        transactionId: null,
+        appointment: {
+          status: 'EXPIRED',
+          expiresAt: new Date(Date.now() - 300_000),
+        },
+      },
+    ]);
+    readOrderTransaction
+      .mockResolvedValueOnce({
+        id: '9001',
+        orderId: '1001',
+        merchantOrderId: 'pay-paid',
+        integrationId: 123,
+        currency: 'EGP',
+        amount: 7000,
+        successful: true,
+        pending: false,
+        isCapture: true,
+        hasParent: false,
+        isRefund: false,
+      })
+      .mockResolvedValueOnce(null);
+
+    await service.runReconcileBatch();
+    expect(recordPaymobCapture).toHaveBeenCalledTimes(1);
+    expect(recordPaymobCapture).toHaveBeenCalledWith({
+      orderId: '1001',
+      transactionId: '9001',
+      currency: 'EGP',
+      amountReceived: 7000,
+      verifiedPaymentId: 'pay-paid',
+    });
+    expect(updateMany).toHaveBeenCalledWith({
+      where: { id: 'pay-expired', status: PaymentStatus.PROCESSING },
+      data: {
+        status: PaymentStatus.FAILED,
+        failureReason: 'Checkout expired without payment.',
+      },
     });
   });
 });

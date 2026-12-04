@@ -1,7 +1,11 @@
 import type { Metadata } from 'next';
 import { redirect } from 'next/navigation';
 import { NotificationCenter } from '../../../components/notification-center';
-import { accessToken, refreshToken } from '../../../lib/server-api';
+import {
+  accessToken,
+  refreshToken,
+  sessionProfile,
+} from '../../../lib/server-api';
 
 export const metadata: Metadata = { title: 'Notifications' };
 
@@ -19,5 +23,6 @@ export default async function NotificationsPage({
       `/sign-in?next=${encodeURIComponent(`/notifications?page=${page}`)}`,
     );
   }
-  return <NotificationCenter key={page} page={page} />;
+  const profile = await sessionProfile();
+  return <NotificationCenter key={page} page={page} role={profile?.role} />;
 }

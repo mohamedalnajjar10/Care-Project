@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { useEffect, useId, useState } from 'react';
-import type { Settlement } from '../lib/booking';
+import { formatCairoDateTime, type Settlement } from '../lib/booking';
 import {
   errorMessage,
   protectedRequest,
@@ -49,8 +49,7 @@ export function DoctorSettlements({ restricted }: { restricted: boolean }) {
   }
 
   return (
-    <main id="main" className="shell directory">
-      <h1>Monthly settlements &amp; 3% fee ledger</h1>
+    <section className="dashboard-doctor-tool" aria-label="Monthly settlements">
       <p className="muted-note">
         Cure retains a flat 3% commission on retained consultation payments.
         Refunds automatically offset the active period before payout approval.
@@ -117,6 +116,9 @@ export function DoctorSettlements({ restricted }: { restricted: boolean }) {
                   </span>
                 )}
               </p>
+              {settlement.legacyMixedCurrency && (
+                <p className="field-error">This historical balance includes multiple currencies and requires reconciliation.</p>
+              )}
               <dl className="billing-grid">
                 <div>
                   <dt>Gross captured</dt>
@@ -164,11 +166,7 @@ export function DoctorSettlements({ restricted }: { restricted: boolean }) {
                           {entry.netDeltaAmount} {entry.currency}
                         </span>
                         <time dateTime={entry.occurredAt}>
-                          {new Intl.DateTimeFormat('en', {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                            timeZone: 'Africa/Cairo',
-                          }).format(new Date(entry.occurredAt))}
+                          {formatCairoDateTime(entry.occurredAt, 'medium')}
                         </time>
                       </li>
                     ))}
@@ -205,6 +203,6 @@ export function DoctorSettlements({ restricted }: { restricted: boolean }) {
           </nav>
         </div>
       )}
-    </main>
+    </section>
   );
 }

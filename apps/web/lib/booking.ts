@@ -8,6 +8,7 @@ export interface Availability {
 }
 
 export type PaymentStatus =
+  | 'PENDING'
   | 'PROCESSING'
   | 'COMPLETED'
   | 'REFUND_PENDING'
@@ -15,6 +16,20 @@ export type PaymentStatus =
   | 'REFUND_FAILED'
   | 'CANCELLED'
   | 'FAILED';
+
+export type AppointmentTab = 'active' | 'completed' | 'history';
+
+export interface PaymobVerifyResult {
+  status: 'confirmed' | 'pending' | 'failed' | 'refund_pending' | 'not_found';
+  appointmentId?: string;
+}
+
+export interface PaymobReturnContext {
+  transactionId?: string;
+  orderId?: string;
+  success?: 'true' | 'false';
+  pending?: 'true' | 'false';
+}
 
 export interface AppointmentPayment {
   id: string;
@@ -34,7 +49,7 @@ export interface Appointment {
   expiresAt: string | null;
   quotedAmount?: string;
   quotedCurrency?: string;
-  patient: { fullName: string };
+  patient: { id?: string; fullName: string };
   status:
     | 'PENDING'
     | 'CONFIRMED'
@@ -92,6 +107,7 @@ export interface Settlement {
   retainedAmount: string;
   platformFeeAmount: string;
   netPayoutAmount: string;
+  legacyMixedCurrency?: boolean;
   status: 'DRAFT' | 'APPROVED' | 'PAID';
   payoutReference: string | null;
   approvedAt: string | null;
@@ -144,6 +160,11 @@ export interface ChatConversation {
   patientId: string;
   doctorProfileId: string;
   lastMessageAt: string | null;
+  canSendMessages?: boolean;
+  closedReason?: 'CONSULTATION_ENDED' | null;
+  activeAppointmentId?: string | null;
+  activeAppointmentDate?: string | null;
+  activeAppointmentStatus?: Appointment['status'] | null;
   patient: { id: string; fullName: string; avatar: string | null };
   doctorProfile: {
     id: string;
@@ -159,6 +180,15 @@ export interface ChatConversation {
     body: string | null;
     createdAt: string;
   } | null;
+}
+
+export interface ConversationStatusUpdate {
+  conversationId: string;
+  canSendMessages: boolean;
+  closedReason: 'CONSULTATION_ENDED' | null;
+  activeAppointmentId: string | null;
+  activeAppointmentDate: string | null;
+  activeAppointmentStatus: Appointment['status'] | null;
 }
 
 export interface MessagesPage {
@@ -185,15 +215,23 @@ export interface CallCredentials {
   url?: string;
   signalNamespace?: string;
   roomName: string;
-  iceServers?: { urls: string | string[] }[];
-  token: string;
+  iceServers?: {
+    urls: string | string[];
+    username?: string;
+    credential?: string;
+  }[];
+  turnConfigured?: boolean;
+  expiresAt?: string;
+  token?: string;
 }
 
 export interface CallStatusResponse {
   eligible: boolean;
   reason: string | null;
+  appointmentStatus?: Appointment['status'];
   windowStart: string;
   windowEnd: string;
+  peerName?: string | null;
   session: CallSession | null;
 }
 
@@ -202,17 +240,15 @@ export interface StartCallResponse {
   credentials: CallCredentials;
 }
 
-export function appointmentTime(date: string, zone: string, withZone = false) {
-  return new Intl.DateTimeFormat('en', {
-    weekday: 'short',
-    month: 'short',
-    day: 'numeric',
-    hour: 'numeric',
-    minute: '2-digit',
-    timeZone: zone,
-    ...(withZone ? { timeZoneName: 'short' } : {}),
-  }).format(new Date(date));
-}
+export {
+  CAIRO_TIMEZONE,
+  appointmentTime,
+  cairoCalendarDate,
+  cairoSlotToUtcIso,
+  formatCairoDate,
+  formatCairoDateTime,
+  formatCallWindow,
+} from './date-time';
 
 export function isAppointmentPaid(row: Appointment): boolean {
   return Boolean(
@@ -234,7 +270,7 @@ export function canPatientReschedule(
 }
 
 export function canAccessCallWindow(
-  row: Appointment,
+  row: Pick<Appointment, 'status' | 'appointmentDate'> & { payment?: Pick<AppointmentPayment, 'status'> | null },
   nowMs: number,
 ): boolean {
   if (!['CONFIRMED', 'RESCHEDULED'].includes(row.status)) return false;
