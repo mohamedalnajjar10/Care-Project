@@ -32,9 +32,83 @@ jobs:
         run: npm exec --workspace=cure-web -- playwright install --with-deps chromium
       - name: Run web Playwright E2E suite (desktop & mobile)
         run: npm run test:e2e --workspace=cure-web
+      - name: Verify bidirectional audio and video over TURN
+        env:
+          CURE_E2E_TURN: '1'
+        run: npm run test:e2e --workspace=cure-web
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
           name: playwright-report
           path: apps/web/playwright-report/
           retention-days: 7
+
+  release-containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      COMPOSE_FILE: compose.release-test.yaml
+      COMPOSE_PROJECT_NAME: cure-release-smoke
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build images, migrate MySQL, and start containers
+        run: docker compose up --build --wait --wait-timeout 120
+      - name: Verify container-to-container API access and web assets
+        run: |
+          docker compose exec -T web node <<'NODE'
+          const assert = require('node:assert/strict');
+          async function verify() {
+            const ready = await fetch('http://api:3000/api/v1/ready');
+            assert.equal(ready.status, 200);
+            const { dependencies } = await ready.json();
+            assert.equal(dependencies.database, 'up');
+            assert.equal(dependencies.redis, 'up');
+            const base = 'http://127.0.0.1:3001';
+            const page = await fetch(base + '/sign-in');
+            assert.equal(page.status, 200);
+            assert.ok(page.headers.get('content-security-policy'));
+            const asset = (await page.text()).match(/\/_next\/static\/[^"]+\.css/);
+            assert.ok(asset, 'The sign-in page should link a CSS asset');
+            assert.equal((await fetch(base + asset[0])).status, 200);
+            const challenge = await fetch(base + '/api/auth/sign-in', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Origin: 'https://web.example.test',
+              },
+              body: JSON.stringify({ mobile: '+12025550190' }),
+            });
+            assert.equal(challenge.status, 200);
+            assert.equal((await challenge.json()).purpose, 'SIGN_IN');
+          }
+          verify().catch((error) => { console.error(error); process.exitCode = 1; });
+          NODE
+      - name: Verify liveness and readiness during a Redis outage
+        run: |
+          docker compose stop redis
+          docker compose exec -T api node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { setTimeout } = require('node:timers/promises');
+          async function verify() {
+            const base = 'http://127.0.0.1:3000/api/v1';
+            for (let attempt = 0; attempt < 15; attempt++) {
+              const ready = await fetch(base + '/ready');
+              if (ready.status === 503) {
+                assert.equal((await ready.json()).code, 'REDIS_UNAVAILABLE');
+                assert.equal((await fetch(base + '/health')).status, 200);
+                return;
+              }
+              await setTimeout(1000);
+            }
+            assert.fail('Readiness stayed healthy after Redis stopped');
+          }
+          verify().catch((error) => { console.error(error); process.exitCode = 1; });
+          NODE
+          docker compose start --wait redis
+          docker compose up --wait --wait-timeout 120
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Remove the disposable test stack
+        if: always()
+        run: docker compose down --volumes

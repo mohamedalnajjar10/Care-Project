@@ -1,6 +1,7 @@
 import {
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
@@ -11,6 +12,7 @@ import { UpdateSpecialtyDto } from './dto/update-specialty.dto';
 
 @Injectable()
 export class SpecialtiesService {
+  private readonly logger = new Logger(SpecialtiesService.name);
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly careSearchIndexer?: CareSearchIndexer,
@@ -25,7 +27,7 @@ export class SpecialtiesService {
     }
 
     const specialty = await this.prisma.specialty.create({ data: dto });
-    await this.careSearchIndexer?.upsertSpecialty(specialty.id);
+    await this.refreshIndex(specialty.id, 'upsert');
     return specialty;
   }
 
@@ -75,7 +77,7 @@ export class SpecialtiesService {
       where: { id },
       data: dto,
     });
-    await this.careSearchIndexer?.upsertSpecialty(updated.id);
+    await this.refreshIndex(updated.id, 'upsert');
     return updated;
   }
 
@@ -90,12 +92,22 @@ export class SpecialtiesService {
     });
     if (assignedDoctors > 0) {
       throw new ConflictException(
-        'Cannot delete a specialization assigned to active doctor profiles',
+        'Cannot delete a specialty assigned to doctor profiles.',
       );
     }
 
     await this.prisma.specialty.delete({ where: { id } });
-    await this.careSearchIndexer?.deleteSpecialty(id);
+    await this.refreshIndex(id, 'delete');
     return { message: 'The specialization has been deleted successfully' };
+  }
+
+  private async refreshIndex(id: string, action: 'upsert' | 'delete') {
+    try {
+      if (action === 'upsert')
+        await this.careSearchIndexer?.upsertSpecialty(id);
+      else await this.careSearchIndexer?.deleteSpecialty(id);
+    } catch {
+      this.logger.warn('Specialty search update could not be delivered.');
+    }
   }
 }

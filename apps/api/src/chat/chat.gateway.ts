@@ -1,4 +1,4 @@
-import { Optional } from '@nestjs/common';
+import { HttpException, Optional } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import {
   ConnectedSocket,
@@ -105,20 +105,27 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection {
     ) {
       throw new WsException('Invalid chat message payload.');
     }
-    const message = await this.chat.sendMessage(
-      userId,
-      payload.conversationId,
-      {
-        clientMessageId: payload.clientMessageId,
-        body: typeof payload.body === 'string' ? payload.body : undefined,
-        attachmentId:
-          typeof payload.attachmentId === 'string' &&
-          uuidPattern.test(payload.attachmentId)
-            ? payload.attachmentId
-            : undefined,
-      },
-    );
-    return { event: 'messageSent', data: message };
+    try {
+      const message = await this.chat.sendMessage(
+        userId,
+        payload.conversationId,
+        {
+          clientMessageId: payload.clientMessageId,
+          body: typeof payload.body === 'string' ? payload.body : undefined,
+          attachmentId:
+            typeof payload.attachmentId === 'string' &&
+            uuidPattern.test(payload.attachmentId)
+              ? payload.attachmentId
+              : undefined,
+        },
+      );
+      return { event: 'messageSent', data: message };
+    } catch (error) {
+      if (error instanceof HttpException) {
+        throw new WsException(error.getResponse());
+      }
+      throw error;
+    }
   }
 
   @SubscribeMessage('typing')
@@ -135,7 +142,14 @@ export class ChatGateway implements OnGatewayInit, OnGatewayConnection {
     ) {
       throw new WsException('Invalid conversationId.');
     }
-    await this.chat.assertMember(conversationId, userId);
+    try {
+      await this.chat.assertCanMessage(conversationId, userId);
+    } catch (error) {
+      if (error instanceof HttpException) {
+        throw new WsException(error.getResponse());
+      }
+      throw error;
+    }
     client.to(`conversation:${conversationId}`).emit('typing', {
       conversationId,
       userId,

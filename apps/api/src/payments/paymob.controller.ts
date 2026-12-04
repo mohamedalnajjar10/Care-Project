@@ -23,6 +23,8 @@ import { RolesGuard } from '../common/guards/roles.guard';
 import {
   PaymobCheckoutDto,
   PaymobCheckoutResponseDto,
+  PaymobVerifyDto,
+  PaymobVerifyResponseDto,
 } from './dto/paymob-checkout.dto';
 import { PaymobService } from './paymob.service';
 
@@ -46,6 +48,20 @@ export class PaymobController {
     @Body() input: PaymobCheckoutDto,
   ) {
     return this.payments.checkout(user.id, input.appointmentId);
+  }
+
+  @Post('paymob/verify')
+  @Throttle({ account: { limit: 20, ttl: 60_000 } })
+  @Roles(Role.PATIENT)
+  @HttpCode(HttpStatus.OK)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Verify and reconcile a Paymob payment directly with the gateway for the signed-in patient',
+  })
+  @ApiOkResponse({ type: PaymobVerifyResponseDto })
+  verify(@CurrentUser() user: { id: string }, @Body() input: PaymobVerifyDto) {
+    return this.payments.verifyPatientPayment(user.id, input);
   }
 
   @Post('webhooks/paymob')

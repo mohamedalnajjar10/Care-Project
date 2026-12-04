@@ -61,12 +61,12 @@ describe('UserController', () => {
       const result = await controller.findAll({ page: 2, limit: 20 });
 
       expect(result).toEqual(paginatedResult);
-      expect(mockUsersService.findAll).toHaveBeenCalledWith(2, 20);
+      expect(mockUsersService.findAll).toHaveBeenCalledWith(2, 20, {});
     });
 
     it('should use default pagination values if omitted', async () => {
       await controller.findAll({});
-      expect(mockUsersService.findAll).toHaveBeenCalledWith(1, 10);
+      expect(mockUsersService.findAll).toHaveBeenCalledWith(1, 10, {});
     });
   });
 

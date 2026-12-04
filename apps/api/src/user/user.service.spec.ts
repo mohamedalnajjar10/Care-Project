@@ -162,7 +162,8 @@ describe('UsersService', () => {
       expect(mockPrismaService.user.findMany).toHaveBeenCalledWith({
         skip: 0,
         take: 10,
-        orderBy: { createdAt: 'desc' },
+        where: {},
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
         select: publicUserSelect,
       });
     });

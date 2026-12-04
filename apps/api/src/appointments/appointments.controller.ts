@@ -164,7 +164,10 @@ export class AppointmentsController {
 
   @Post(':id/complete')
   @Roles(Role.DOCTOR)
-  @ApiOperation({ summary: 'Mark an ended confirmed appointment completed' })
+  @ApiOperation({
+    summary:
+      'End a confirmed consultation, mark the appointment completed, and close active calls and chat',
+  })
   completeAppointment(
     @CurrentUser() user: Actor,
     @Param('id', ParseUUIDPipe) id: string,

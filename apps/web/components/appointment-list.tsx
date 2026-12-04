@@ -1,33 +1,33 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import {
   appointmentTime,
   bookingRequest,
+  CAIRO_TIMEZONE,
   canAccessCallWindow,
   canPatientReschedule,
   isAppointmentPaid,
   type Appointment,
   type AppointmentPage,
   type AppointmentPayment,
+  type AppointmentTab,
+  type PaymobReturnContext,
+  type PaymobVerifyResult,
 } from '../lib/booking';
 import {
   errorMessage,
   protectedRequest,
   RequestError,
 } from '../lib/client-api';
+import {
+  appointmentApiQuery,
+  appointmentStatusLabels,
+  queryHref,
+} from '../lib/dashboard';
 import { BookingSlots } from './booking-slots';
 import { PaymobCheckoutControl } from './paymob-checkout-control';
-
-const statusLabels: Record<Appointment['status'], string> = {
-  PENDING: 'Awaiting payment',
-  CONFIRMED: 'Confirmed',
-  RESCHEDULED: 'Rescheduled',
-  CANCELLED: 'Cancelled',
-  COMPLETED: 'Completed',
-  EXPIRED: 'Expired',
-};
 
 interface PatientReviewRecord {
   id: string;
@@ -36,6 +36,20 @@ interface PatientReviewRecord {
   rating: number;
   comment: string | null;
 }
+
+interface StatusBanner {
+  tone: 'info' | 'success' | 'warning' | 'error';
+  text: string;
+  allowRecheck?: boolean;
+  linkHref?: string;
+  linkLabel?: string;
+}
+
+const patientTabs: ReadonlyArray<{ id: AppointmentTab; label: string }> = [
+  { id: 'active', label: 'Upcoming & active' },
+  { id: 'completed', label: 'Completed' },
+  { id: 'history', label: 'Cancelled & expired' },
+];
 
 function formatMoney(amount: string): string {
   const num = Number(amount);
@@ -53,7 +67,9 @@ function paymentStatusLabel(payment: AppointmentPayment): string {
     case 'REFUND_FAILED':
       return 'Refund failed — contact support';
     case 'PROCESSING':
-      return `Checkout pending (${formatMoney(payment.amount)} ${payment.currency})`;
+      return `Checkout started (${formatMoney(payment.amount)} ${payment.currency})`;
+    case 'PENDING':
+      return `Awaiting payment (${formatMoney(payment.amount)} ${payment.currency})`;
     case 'CANCELLED':
       return 'Payment cancelled';
     case 'FAILED':
@@ -61,14 +77,26 @@ function paymentStatusLabel(payment: AppointmentPayment): string {
   }
 }
 
+function cleanReturnQuery(tab: AppointmentTab, page: number) {
+  if (typeof window === 'undefined') return;
+  const clean = new URLSearchParams();
+  if (tab !== 'active') clean.set('tab', tab);
+  if (page > 1) clean.set('page', String(page));
+  window.history.replaceState(null, '', queryHref('/appointments', clean));
+}
+
 export function AppointmentList({
   page,
+  activeTab = 'active',
   restricted,
-  verifyingReturn = false,
+  paymobReturn,
+  workspaceFilters,
 }: {
   page: number;
+  activeTab?: AppointmentTab;
   restricted: boolean;
-  verifyingReturn?: boolean;
+  paymobReturn?: PaymobReturnContext;
+  workspaceFilters?: string;
 }) {
   const [data, setData] = useState<AppointmentPage>();
   const [reviewsByDoctor, setReviewsByDoctor] = useState<
@@ -83,19 +111,177 @@ export function AppointmentList({
   const [reviewRating, setReviewRating] = useState('5');
   const [reviewComment, setReviewComment] = useState('');
   const [mutating, setMutating] = useState(false);
-  const [verifying, setVerifying] = useState(verifyingReturn);
-  const [verifyTimedOut, setVerifyTimedOut] = useState(false);
-  const [now, setNow] = useState(0);
+  const [checkingPayment, setCheckingPayment] = useState(Boolean(paymobReturn));
+  const [banner, setBanner] = useState<StatusBanner | undefined>(
+    paymobReturn
+      ? {
+          tone: 'info',
+          text: 'Verifying payment with Paymob…',
+        }
+      : undefined,
+  );
+  const [now, setNow] = useState(() => Date.now());
+
+  const inWorkspace = workspaceFilters !== undefined;
+
+  const refresh = useCallback(() => {
+    setError('');
+    setAttempt((value) => value + 1);
+  }, []);
+
+  const handleVerifiedResult = useCallback(
+    (result: PaymobVerifyResult, explicitlyDeclined = false) => {
+      if (result.status === 'confirmed') {
+        setBanner({
+          tone: 'success',
+          text: 'Payment confirmed! Your appointment is booked and ready for chat and calls.',
+        });
+        cleanReturnQuery(activeTab, page);
+        refresh();
+        return true;
+      }
+      if (result.status === 'refund_pending') {
+        setBanner({
+          tone: 'warning',
+          text: 'Your payment arrived after the reservation expired. A full refund has been queued automatically.',
+          linkHref: '/appointments?tab=history',
+          linkLabel: 'View in Cancelled & expired',
+        });
+        cleanReturnQuery(activeTab, page);
+        refresh();
+        return true;
+      }
+      if (result.status === 'failed' || explicitlyDeclined) {
+        setBanner({
+          tone: 'error',
+          text: 'Payment was declined or cancelled at Paymob. You can retry before your reservation expires.',
+        });
+        cleanReturnQuery(activeTab, page);
+        refresh();
+        return true;
+      }
+      return false;
+    },
+    [activeTab, page, refresh],
+  );
+
+  const recheckPaymobReturn = useCallback(async () => {
+    if (!paymobReturn || checkingPayment) return;
+    setCheckingPayment(true);
+    setBanner({ tone: 'info', text: 'Checking payment status with Paymob…' });
+    try {
+      const result = await bookingRequest<PaymobVerifyResult>('/verify-payment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(paymobReturn.transactionId
+            ? { transactionId: paymobReturn.transactionId }
+            : {}),
+          ...(paymobReturn.orderId ? { orderId: paymobReturn.orderId } : {}),
+        }),
+      });
+      const resolved = handleVerifiedResult(
+        result,
+        paymobReturn.success === 'false' && paymobReturn.pending !== 'true',
+      );
+      if (!resolved) {
+        setBanner({
+          tone: 'info',
+          text: 'Payment confirmation is still being processed by Paymob. You can check again in a moment.',
+          allowRecheck: true,
+        });
+        refresh();
+      }
+    } catch (problem: unknown) {
+      setBanner({
+        tone: 'error',
+        text: errorMessage(problem),
+        allowRecheck: true,
+      });
+    } finally {
+      setCheckingPayment(false);
+    }
+  }, [checkingPayment, handleVerifiedResult, paymobReturn, refresh]);
+
+  useEffect(() => {
+    if (restricted || !paymobReturn) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    let polls = 0;
+
+    async function verifyLoop() {
+      try {
+        const result = await bookingRequest<PaymobVerifyResult>(
+          '/verify-payment',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...(paymobReturn?.transactionId
+                ? { transactionId: paymobReturn.transactionId }
+                : {}),
+              ...(paymobReturn?.orderId
+                ? { orderId: paymobReturn.orderId }
+                : {}),
+            }),
+            signal: controller.signal,
+          },
+        );
+        if (controller.signal.aborted) return;
+        const declined =
+          paymobReturn?.success === 'false' && paymobReturn.pending !== 'true';
+        if (handleVerifiedResult(result, declined)) {
+          setCheckingPayment(false);
+          return;
+        }
+        if (polls < 4) {
+          polls += 1;
+          timer = window.setTimeout(() => {
+            void verifyLoop();
+          }, 2_000);
+        } else {
+          setCheckingPayment(false);
+          setBanner({
+            tone: 'info',
+            text: 'Payment confirmation is still being processed by Paymob. You can check again in a moment.',
+            allowRecheck: true,
+          });
+          refresh();
+        }
+      } catch (problem: unknown) {
+        if (controller.signal.aborted) return;
+        setCheckingPayment(false);
+        if (problem instanceof RequestError && problem.status === 503) {
+          setBanner(undefined);
+          cleanReturnQuery(activeTab, page);
+          refresh();
+          return;
+        }
+        setBanner({
+          tone: 'info',
+          text: 'Could not reach the payment gateway right now. Check status again in a moment.',
+          allowRecheck: true,
+        });
+      }
+    }
+
+    void verifyLoop();
+    return () => {
+      controller.abort();
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [activeTab, handleVerifiedResult, page, paymobReturn, refresh, restricted]);
 
   useEffect(() => {
     if (restricted) return;
     const controller = new AbortController();
-    let pollTimer: number | undefined;
-    let pollCount = 0;
 
     async function load() {
       try {
-        const result = await bookingRequest<AppointmentPage>(`?page=${page}`, {
+        const filters = new URLSearchParams(workspaceFilters);
+        if (!inWorkspace) filters.set('view', activeTab);
+        const query = appointmentApiQuery(filters, page);
+        const result = await bookingRequest<AppointmentPage>('?' + query, {
           signal: controller.signal,
         });
         if (controller.signal.aborted) return;
@@ -103,10 +289,9 @@ export function AppointmentList({
         setNow(Date.now());
 
         if (result.perspective === 'patient') {
-          protectedRequest<{ data?: PatientReviewRecord[] } | PatientReviewRecord[]>(
-            '/api/reviews',
-            { signal: controller.signal },
-          )
+          protectedRequest<
+            { data?: PatientReviewRecord[] } | PatientReviewRecord[]
+          >('/api/reviews', { signal: controller.signal })
             .then((reviewsPayload) => {
               const items = Array.isArray(reviewsPayload)
                 ? reviewsPayload
@@ -123,27 +308,8 @@ export function AppointmentList({
               // Keep appointments visible even if reviews lookup fails transiently.
             });
         }
-
-        if (verifyingReturn) {
-          const hasConfirmed = result.data.some((row) =>
-            ['CONFIRMED', 'RESCHEDULED'].includes(row.status),
-          );
-          const hasPending = result.data.some((row) => row.status === 'PENDING');
-          if (hasConfirmed || !hasPending) {
-            setVerifying(false);
-          } else if (pollCount < 6) {
-            pollCount += 1;
-            pollTimer = window.setTimeout(() => {
-              void load();
-            }, 1_500);
-          } else {
-            setVerifying(false);
-            setVerifyTimedOut(true);
-          }
-        }
       } catch (problem: unknown) {
         if (controller.signal.aborted) return;
-        setVerifying(false);
         if (problem instanceof RequestError && problem.status === 403) {
           setAccessDenied(true);
           return;
@@ -156,29 +322,36 @@ export function AppointmentList({
     const interval = window.setInterval(() => setNow(Date.now()), 5_000);
     return () => {
       controller.abort();
-      if (pollTimer) window.clearTimeout(pollTimer);
       window.clearInterval(interval);
     };
-  }, [page, attempt, restricted, verifyingReturn]);
-
-  function refresh() {
-    setError('');
-    setVerifyTimedOut(false);
-    setData(undefined);
-    setAttempt((value) => value + 1);
-  }
+  }, [activeTab, attempt, inWorkspace, page, restricted, workspaceFilters]);
 
   async function cancel(id: string) {
     if (mutating) return;
     setMutating(true);
     setError('');
     try {
-      await bookingRequest(`/${id}/cancel`, {
+      const updated = await bookingRequest<Appointment>(`/${id}/cancel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: '{}',
       });
       setCancelling(undefined);
+      const refundText =
+        updated.payment &&
+        ['REFUND_PENDING', 'REFUNDED'].includes(updated.payment.status)
+          ? ` — ${paymentStatusLabel(updated.payment)}`
+          : '';
+      setBanner({
+        tone: 'info',
+        text: `Appointment cancelled${refundText}.`,
+        ...(!inWorkspace && activeTab !== 'history'
+          ? {
+              linkHref: '/appointments?tab=history',
+              linkLabel: 'View in Cancelled & expired',
+            }
+          : {}),
+      });
       refresh();
     } catch (problem) {
       setError(errorMessage(problem));
@@ -194,6 +367,16 @@ export function AppointmentList({
     try {
       await bookingRequest(`/${id}/complete`, {
         method: 'POST',
+      });
+      setBanner({
+        tone: 'success',
+        text: 'Appointment marked as Completed. Patient chat and calls are now closed for this consultation.',
+        ...(!inWorkspace && activeTab !== 'completed'
+          ? {
+              linkHref: '/appointments?tab=completed',
+              linkLabel: 'View in Completed',
+            }
+          : {}),
       });
       refresh();
     } catch (problem) {
@@ -232,30 +415,105 @@ export function AppointmentList({
   }
 
   const doctorView = data?.perspective === 'doctor';
+  const Container = inWorkspace ? 'section' : 'main';
+  const path = inWorkspace ? '/doctor/appointments' : '/appointments';
+
+  function tabLink(tab: AppointmentTab) {
+    const query = new URLSearchParams();
+    if (tab !== 'active') query.set('tab', tab);
+    return queryHref('/appointments', query);
+  }
+
+  function pageLink(destination: number) {
+    const query = new URLSearchParams(workspaceFilters);
+    if (!inWorkspace && activeTab !== 'active') query.set('tab', activeTab);
+    if (destination > 1 || inWorkspace) query.set('page', String(destination));
+    return queryHref(path, query);
+  }
+
+  const emptyHeading = inWorkspace
+    ? 'No appointments'
+    : activeTab === 'active'
+      ? 'No upcoming appointments'
+      : activeTab === 'completed'
+        ? 'No completed appointments yet'
+        : 'No cancelled or expired appointments';
+
+  const emptyDescription = inWorkspace
+    ? ''
+    : activeTab === 'active'
+      ? 'Confirmed visits and active payment holds appear here.'
+      : activeTab === 'completed'
+        ? 'Completed consultations appear here so you can revisit chat or leave a review.'
+        : 'Cancelled visits, refunds, and expired reservations are kept here for your records.';
+
   return (
-    <main id="main" className="shell directory">
-      <h1>My appointments</h1>
-      {verifying && (
-        <p role="status" className="state-panel">
-          Verifying payment with server…
-        </p>
-      )}
-      {verifyTimedOut && (
-        <div role="status" className="state-panel">
-          <p>
-            Payment confirmation is still being processed by the gateway. Refresh
-            in a moment to see the confirmed status.
-          </p>
-          <button type="button" className="button secondary" onClick={refresh}>
-            Refresh status
-          </button>
+    <Container
+      id={inWorkspace ? undefined : 'main'}
+      className={inWorkspace ? 'dashboard-appointment-list' : 'shell directory'}
+      aria-label={inWorkspace ? 'Appointment results' : undefined}
+    >
+      {!inWorkspace && (
+        <div className="appointments-header">
+          <div>
+            <h1>My appointments</h1>
+            <p className="muted-note">
+              Track confirmed visits, complete pending payments, and manage your
+              booking history. All times are shown in Cairo time (Africa/Cairo).
+            </p>
+          </div>
+          {!restricted && !accessDenied && (
+            <nav
+              className="dashboard-tabs appointments-tabs"
+              aria-label="Appointment categories"
+            >
+              {patientTabs.map((tab) => (
+                <Link
+                  key={tab.id}
+                  href={tabLink(tab.id)}
+                  aria-current={activeTab === tab.id ? 'page' : undefined}
+                >
+                  {tab.label}
+                </Link>
+              ))}
+            </nav>
+          )}
         </div>
       )}
+
+      {banner && (
+        <div
+          role={banner.tone === 'error' ? 'alert' : 'status'}
+          className="appointment-banner"
+          data-tone={banner.tone}
+        >
+          <p>{banner.text}</p>
+          <div className="booking-actions">
+            {banner.allowRecheck && (
+              <button
+                type="button"
+                className="button secondary"
+                disabled={checkingPayment}
+                onClick={() => void recheckPaymobReturn()}
+              >
+                {checkingPayment ? 'Checking…' : 'Check payment status'}
+              </button>
+            )}
+            {banner.linkHref && banner.linkLabel && (
+              <Link href={banner.linkHref} className="button secondary">
+                {banner.linkLabel}
+              </Link>
+            )}
+          </div>
+        </div>
+      )}
+
       {error && (
         <p role="alert" className="field-error">
           {error}
         </p>
       )}
+
       {restricted || accessDenied ? (
         <div className="state-panel">
           <h2>Appointments are available to patients and doctors</h2>
@@ -271,17 +529,23 @@ export function AppointmentList({
         )
       ) : !data.data.length ? (
         <div className="state-panel">
-          <h2>No appointments</h2>
+          <h2>{emptyHeading}</h2>
+          {emptyDescription && <p>{emptyDescription}</p>}
           {page > 1 ? (
-            <Link href="/appointments">Back to appointments</Link>
+            <Link href={pageLink(1)}>Back to first page</Link>
           ) : (
-            !doctorView && <Link href="/doctors">Find a doctor</Link>
+            !inWorkspace &&
+            !doctorView &&
+            activeTab === 'active' && (
+              <Link href="/doctors" className="button primary">
+                Find a doctor
+              </Link>
+            )
           )}
         </div>
       ) : (
         <div className="appointment-list">
           {data.data.map((row) => {
-            const timezone = row.doctorProfile.clinicTimezone;
             const status =
               row.status === 'PENDING' &&
               row.expiresAt &&
@@ -290,6 +554,8 @@ export function AppointmentList({
                 : row.status;
             const paid = isAppointmentPaid(row);
             const futureVisit = new Date(row.appointmentDate).getTime() > now;
+            const visitEnded =
+              new Date(row.appointmentDate).getTime() + 30 * 60_000 <= now;
             const editable =
               ['PENDING', 'CONFIRMED', 'RESCHEDULED'].includes(status) &&
               futureVisit;
@@ -304,143 +570,190 @@ export function AppointmentList({
             const existingReview = reviewsByDoctor[row.doctorProfileId];
 
             return (
-              <article key={row.id} className="profile-panel">
-                <h2>
-                  {doctorView
-                    ? row.patient.fullName
-                    : row.doctorProfile.user.fullName}
-                </h2>
-                <p>{row.doctorProfile.hospitalName}</p>
-                <p>
-                  <time dateTime={row.appointmentDate}>
-                    {appointmentTime(row.appointmentDate, timezone, true)}
-                  </time>
-                </p>
-                <p className="badge-row">
-                  <strong className="status-badge">
-                    {statusLabels[status]}
+              <article
+                key={row.id}
+                className="profile-panel appointment-card"
+                data-status={status}
+              >
+                <div className="appointment-card-head">
+                  <div>
+                    <h2>
+                      {doctorView
+                        ? row.patient.fullName
+                        : row.doctorProfile.user.fullName}
+                    </h2>
+                    <p className="appointment-clinic">
+                      {row.doctorProfile.hospitalName}
+                    </p>
+                  </div>
+                  <strong className="dashboard-status" data-status={status}>
+                    {appointmentStatusLabels[status]}
                   </strong>
-                  {row.quotedAmount && (
-                    <span className="fee-chip">
-                      {formatMoney(row.quotedAmount)}{' '}
-                      {row.quotedCurrency ?? 'EGP'}
-                    </span>
-                  )}
-                  {row.payment && (
-                    <span className="payment-badge">
-                      {paymentStatusLabel(row.payment)}
-                    </span>
-                  )}
-                </p>
+                </div>
+
+                <div className="appointment-meta">
+                  <p className="appointment-slot-time">
+                    <time dateTime={row.appointmentDate}>
+                      {appointmentTime(
+                        row.appointmentDate,
+                        CAIRO_TIMEZONE,
+                        true,
+                        inWorkspace,
+                      )}
+                    </time>
+                  </p>
+                  <div className="badge-row">
+                    {row.quotedAmount && (
+                      <span className="fee-chip">
+                        {formatMoney(row.quotedAmount)}{' '}
+                        {row.quotedCurrency ?? 'EGP'}
+                      </span>
+                    )}
+                    {row.payment && (
+                      <span
+                        className="payment-badge"
+                        data-payment-status={row.payment.status}
+                      >
+                        {paymentStatusLabel(row.payment)}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
                 {status === 'PENDING' && row.expiresAt && (
-                  <p>
-                    Reservation expires{' '}
+                  <p className="muted-note">
+                    Reservation hold expires{' '}
                     <time dateTime={row.expiresAt}>
-                      {appointmentTime(row.expiresAt, timezone, true)}
+                      {appointmentTime(row.expiresAt, CAIRO_TIMEZONE, true)}
                     </time>
                   </p>
                 )}
+
                 {!doctorView && status === 'PENDING' && (
                   <PaymobCheckoutControl
                     appointmentId={row.id}
+                    processing={row.payment?.status === 'PROCESSING'}
                     onRefresh={refresh}
+                    onVerified={(result) => {
+                      handleVerifiedResult(result);
+                    }}
                   />
                 )}
-                {editable && (
-                  <div className="booking-actions">
-                    {reschedulable && (
-                      <button
-                        type="button"
-                        className="button secondary"
-                        disabled={mutating}
-                        onClick={() => {
-                          setCancelling(undefined);
-                          setRescheduling(
-                            rescheduling === row.id ? undefined : row.id,
-                          );
-                        }}
-                      >
-                        {rescheduling === row.id
-                          ? 'Keep current time'
-                          : 'Reschedule'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="button quiet"
-                      disabled={mutating}
-                      onClick={() => {
-                        setRescheduling(undefined);
-                        setCancelling(
-                          cancelling === row.id ? undefined : row.id,
-                        );
-                      }}
-                    >
-                      Cancel
-                    </button>
+
+                {(commsEnabled ||
+                  callReady ||
+                  (doctorView && ['CONFIRMED', 'RESCHEDULED'].includes(status)) ||
+                  (!doctorView && status === 'COMPLETED') ||
+                  editable) && (
+                  <div className="appointment-card-actions">
+                    <div className="booking-actions">
+                      {commsEnabled && (
+                        <Link
+                          href={
+                            doctorView && row.patient.id
+                              ? `/messages?patientId=${row.patient.id}`
+                              : `/messages?doctorProfileId=${row.doctorProfileId}`
+                          }
+                          className="button secondary"
+                        >
+                          {status === 'COMPLETED' || visitEnded
+                            ? 'View chat history'
+                            : 'Open chat'}
+                        </Link>
+                      )}
+                      {callReady ? (
+                        <Link
+                          href={`/calls/${row.id}`}
+                          className="button primary"
+                        >
+                          Join call
+                        </Link>
+                      ) : (
+                        ['CONFIRMED', 'RESCHEDULED'].includes(status) &&
+                        row.payment?.status === 'COMPLETED' &&
+                        !visitEnded && (
+                          <Link
+                            href={`/calls/${row.id}`}
+                            className="button quiet"
+                          >
+                            Call room
+                          </Link>
+                        )
+                      )}
+                      {doctorView &&
+                        ['CONFIRMED', 'RESCHEDULED'].includes(status) && (
+                          <button
+                            type="button"
+                            className="button secondary"
+                            disabled={mutating}
+                            onClick={() => void complete(row.id)}
+                          >
+                            Mark completed
+                          </button>
+                        )}
+                      {!doctorView && status === 'COMPLETED' && (
+                        <button
+                          type="button"
+                          className="button secondary"
+                          disabled={mutating}
+                          onClick={() => {
+                            if (reviewingDoctor === row.doctorProfileId) {
+                              setReviewingDoctor(undefined);
+                              return;
+                            }
+                            setReviewRating(
+                              String(existingReview?.rating ?? 5),
+                            );
+                            setReviewComment(existingReview?.comment ?? '');
+                            setReviewingDoctor(row.doctorProfileId);
+                          }}
+                        >
+                          {existingReview ? 'Update review' : 'Leave review'}
+                        </button>
+                      )}
+                      {editable && reschedulable && (
+                        <button
+                          type="button"
+                          className="button secondary"
+                          disabled={mutating}
+                          onClick={() => {
+                            setCancelling(undefined);
+                            setRescheduling(
+                              rescheduling === row.id ? undefined : row.id,
+                            );
+                          }}
+                        >
+                          {rescheduling === row.id
+                            ? 'Keep current time'
+                            : 'Reschedule'}
+                        </button>
+                      )}
+                      {editable && (
+                        <button
+                          type="button"
+                          className="button quiet"
+                          disabled={mutating}
+                          onClick={() => {
+                            setRescheduling(undefined);
+                            setCancelling(
+                              cancelling === row.id ? undefined : row.id,
+                            );
+                          }}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
+
                 {editable && !reschedulable && paid && !doctorView && (
                   <p className="muted-note">
                     Paid appointments cannot be rescheduled within 24 hours of
                     start time.
                   </p>
                 )}
-                <div className="booking-actions">
-                  {doctorView &&
-                    ['CONFIRMED', 'RESCHEDULED'].includes(status) &&
-                    new Date(row.appointmentDate).getTime() + 30 * 60_000 <=
-                      now && (
-                      <button
-                        type="button"
-                        className="button secondary"
-                        disabled={mutating}
-                        onClick={() => void complete(row.id)}
-                      >
-                        Mark completed
-                      </button>
-                    )}
-                  {commsEnabled && (
-                    <Link
-                      href={`/messages?doctorProfileId=${row.doctorProfileId}`}
-                      className="button quiet"
-                    >
-                      Open chat
-                    </Link>
-                  )}
-                  {callReady ? (
-                    <Link href={`/calls/${row.id}`} className="button primary">
-                      Join call
-                    </Link>
-                  ) : (
-                    ['CONFIRMED', 'RESCHEDULED'].includes(status) &&
-                    row.payment?.status === 'COMPLETED' && (
-                      <Link href={`/calls/${row.id}`} className="button quiet">
-                        Call room
-                      </Link>
-                    )
-                  )}
-                  {!doctorView && status === 'COMPLETED' && (
-                    <button
-                      type="button"
-                      className="button secondary"
-                      disabled={mutating}
-                      onClick={() => {
-                        if (reviewingDoctor === row.doctorProfileId) {
-                          setReviewingDoctor(undefined);
-                          return;
-                        }
-                        setReviewRating(
-                          String(existingReview?.rating ?? 5),
-                        );
-                        setReviewComment(existingReview?.comment ?? '');
-                        setReviewingDoctor(row.doctorProfileId);
-                      }}
-                    >
-                      {existingReview ? 'Update review' : 'Leave review'}
-                    </button>
-                  )}
-                </div>
+
                 {!doctorView && status === 'COMPLETED' && existingReview && (
                   <p className="muted-note">
                     Your review: {existingReview.rating}/5
@@ -449,6 +762,7 @@ export function AppointmentList({
                       : ''}
                   </p>
                 )}
+
                 {!doctorView &&
                   status === 'COMPLETED' &&
                   reviewingDoctor === row.doctorProfileId && (
@@ -501,6 +815,7 @@ export function AppointmentList({
                       </div>
                     </form>
                   )}
+
                 {editable && rescheduling === row.id && (
                   <BookingSlots
                     doctorId={row.doctorProfileId}
@@ -511,6 +826,7 @@ export function AppointmentList({
                     }}
                   />
                 )}
+
                 {editable && cancelling === row.id && (
                   <div className="booking-actions">
                     <span>
@@ -544,16 +860,22 @@ export function AppointmentList({
               </article>
             );
           })}
-          <nav className="booking-actions" aria-label="Appointment pages">
-            {page > 1 && (
-              <Link href={`/appointments?page=${page - 1}`}>Previous page</Link>
-            )}
-            {page < data.meta.totalPages && (
-              <Link href={`/appointments?page=${page + 1}`}>Next page</Link>
-            )}
-          </nav>
+          {data.meta.totalPages > 1 && (
+            <nav className="booking-actions" aria-label="Appointment pages">
+              {page > 1 && (
+                <Link href={pageLink(page - 1)} className="button secondary">
+                  Previous page
+                </Link>
+              )}
+              {page < data.meta.totalPages && page < 10_000 && (
+                <Link href={pageLink(page + 1)} className="button secondary">
+                  Next page
+                </Link>
+              )}
+            </nav>
+          )}
         </div>
       )}
-    </main>
+    </Container>
   );
 }

@@ -11,7 +11,11 @@ import { PrismaService } from 'src/prisma/prisma.service';
 import { CareSearchIndexer } from 'src/search/indexes/care-search.indexer';
 import { CareSearchService } from 'src/search/indexes/care-search.service';
 import { MeiliService } from 'src/search/meili/meili.service';
-import { CreateDoctorProfileDto } from './dto/create-doctor-profile.dto';
+import {
+  CreateDoctorProfileDto,
+  type OwnDoctorProfileDto,
+  type UpdateDoctorProfileDto,
+} from './dto/create-doctor-profile.dto';
 import { DoctorDetailDto } from './dto/doctor-detail.dto';
 import {
   DoctorSearchType,
@@ -30,6 +34,16 @@ function searchRelations(userId: string) {
 type SearchDoctor = Prisma.DoctorProfileGetPayload<{
   include: ReturnType<typeof searchRelations>;
 }>;
+
+const ownProfileSelect = {
+  id: true,
+  specialtyId: true,
+  hospitalName: true,
+  workingHours: true,
+  experience: true,
+  consultationFee: true,
+  about: true,
+} satisfies Prisma.DoctorProfileSelect;
 
 function doctorResult(doctor: SearchDoctor) {
   return {
@@ -135,11 +149,7 @@ export class DoctorsService {
           about: dto.about,
         },
       });
-      await this.careSearchIndexer.upsertDoctorProfile(profile.id).catch(() => {
-        this.logger.warn(
-          'Doctor profile search update could not be delivered.',
-        );
-      });
+      await this.refreshProfileIndex(profile.id);
       return profile;
     } catch (error: unknown) {
       if (isUniqueViolation(error)) {
@@ -147,6 +157,52 @@ export class DoctorsService {
       }
       throw error;
     }
+  }
+
+  async getOwnProfile(userId: string): Promise<OwnDoctorProfileDto> {
+    const profile = await this.prisma.doctorProfile.findUnique({
+      where: { userId },
+      select: ownProfileSelect,
+    });
+    if (!profile) throw new NotFoundException('Doctor profile not found.');
+    return { ...profile, consultationFee: profile.consultationFee.toFixed(2) };
+  }
+
+  async updateOwnProfile(
+    userId: string,
+    dto: UpdateDoctorProfileDto,
+  ): Promise<OwnDoctorProfileDto> {
+    await this.getOwnProfile(userId);
+    if (
+      dto.specialtyId &&
+      !(await this.prisma.specialty.findUnique({
+        where: { id: dto.specialtyId },
+        select: { id: true },
+      }))
+    ) {
+      throw new BadRequestException('Specialty not found.');
+    }
+
+    const profile = await this.prisma.doctorProfile.update({
+      where: { userId },
+      data: {
+        specialtyId: dto.specialtyId,
+        hospitalName: dto.hospitalName,
+        workingHours: dto.workingHours,
+        experience: dto.experience,
+        consultationFee: dto.consultationFee,
+        about: dto.about === undefined ? undefined : dto.about || null,
+      },
+      select: ownProfileSelect,
+    });
+    await this.refreshProfileIndex(profile.id);
+    return { ...profile, consultationFee: profile.consultationFee.toFixed(2) };
+  }
+
+  private async refreshProfileIndex(id: string) {
+    await this.careSearchIndexer.upsertDoctorProfile(id).catch(() => {
+      this.logger.warn('Doctor profile search update could not be delivered.');
+    });
   }
 
   async searchDoctors(currentUserId: string, query: SearchDoctorsDto) {

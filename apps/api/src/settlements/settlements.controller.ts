@@ -34,6 +34,8 @@ export class SettlementsController {
   @Roles(Role.DOCTOR)
   @ApiOperation({
     summary: 'List monthly settlements and 3% fee ledger for current doctor',
+    description:
+      'Settlements are grouped by currency. legacyMixedCurrency flags historical totals requiring reconciliation.',
   })
   doctorSettlements(
     @CurrentUser() user: Actor,
@@ -44,7 +46,11 @@ export class SettlementsController {
 
   @Get('admin/settlements')
   @Roles(Role.ADMIN)
-  @ApiOperation({ summary: 'List all doctor settlements (admin only)' })
+  @ApiOperation({
+    summary: 'List all doctor settlements (admin only)',
+    description:
+      'Settlements are grouped by currency. legacyMixedCurrency flags historical totals requiring reconciliation.',
+  })
   adminSettlements(@Query() query: SettlementsQueryDto) {
     return this.settlements.listAdminSettlements(query);
   }
@@ -62,6 +68,8 @@ export class SettlementsController {
   @Roles(Role.ADMIN)
   @ApiOperation({
     summary: 'Mark an approved doctor settlement as paid with reference',
+    description:
+      'Historical mixed-currency settlements are blocked until they are reconciled.',
   })
   markPaid(@Param('id', ParseUUIDPipe) id: string, @Body() dto: MarkPaidDto) {
     return this.settlements.markPaid(id, dto.payoutReference);

@@ -61,9 +61,10 @@ export class NotificationsGateway
   }
 
   @SubscribeMessage('subscribe')
-  handleSubscribe(@ConnectedSocket() client: Socket) {
+  async handleSubscribe(@ConnectedSocket() client: Socket) {
     const { userId } = client.data as AuthenticatedSocketData;
     if (!userId) throw new WsException('Authentication required.');
+    await client.join(`user:${userId}`);
     return { event: 'subscribed', data: { userId } };
   }
 

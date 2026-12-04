@@ -55,6 +55,159 @@ describe('Care API (e2e)', () => {
     await server.get(`${apiPrefix}/docs-json`).expect(200);
   });
 
+  it('scopes workspace appointments by role, owner, and the clinic calendar', async () => {
+    const prisma = app.get(PrismaService);
+    const http = request(app.getHttpServer());
+    const secret = app
+      .get(ConfigService)
+      .getOrThrow<string>('JWT_ACCESS_SECRET');
+    const authorization = (id: string) =>
+      'Bearer ' +
+      app.get(JwtService).sign({ sub: id }, { secret, expiresIn: '5m' });
+    const suffix = randomUUID();
+    const startsAt = new Date('2090-12-01T22:30:00.000Z');
+    const fixture = await prisma.$transaction(async (tx) => {
+      const specialty = await tx.specialty.create({
+        data: { name: 'Workspace ' + suffix },
+      });
+      const admin = await tx.user.create({
+        data: { fullName: 'Workspace Admin ' + suffix, role: 'ADMIN' },
+      });
+      const patient = await tx.user.create({
+        data: { fullName: 'Workspace Patient ' + suffix },
+      });
+      const createDoctor = async (label: string) => {
+        const user = await tx.user.create({
+          data: { fullName: label + suffix, role: 'DOCTOR' },
+        });
+        const profile = await tx.doctorProfile.create({
+          data: {
+            userId: user.id,
+            specialtyId: specialty.id,
+            hospitalName: 'Workspace Clinic',
+            workingHours: '09:00–17:00',
+            clinicTimezone: 'Africa/Cairo',
+          },
+        });
+        return { user, profile };
+      };
+      const doctor = await createDoctor('Workspace Doctor ');
+      const other = await createDoctor('Other Doctor ');
+      const appointment = await tx.appointment.create({
+        data: {
+          patientId: patient.id,
+          doctorProfileId: doctor.profile.id,
+          appointmentDate: startsAt,
+          status: 'CONFIRMED',
+          notes: 'Private synthetic appointment note',
+        },
+      });
+      await tx.appointment.create({
+        data: {
+          patientId: patient.id,
+          doctorProfileId: doctor.profile.id,
+          appointmentDate: new Date('2090-12-02T00:00:00.000Z'),
+          status: 'CONFIRMED',
+        },
+      });
+      return { specialty, admin, patient, doctor, other, appointment };
+    });
+
+    const admin = authorization(fixture.admin.id);
+    const doctor = authorization(fixture.doctor.user.id);
+    const other = authorization(fixture.other.user.id);
+    const patient = authorization(fixture.patient.id);
+    const adminList = apiPrefix + '/admin/appointments';
+    const doctorOverview = apiPrefix + '/doctor/overview';
+    try {
+      await http.get(adminList).expect(401);
+      await http.get(adminList).set('Authorization', doctor).expect(403);
+      await http.get(doctorOverview).set('Authorization', patient).expect(403);
+      await http
+        .get(apiPrefix + '/admin/overview')
+        .set('Authorization', admin)
+        .expect(200)
+        .expect(({ body }: { body: unknown }) => {
+          expect(body).toMatchObject({ timeZone: 'Africa/Cairo' });
+          expect(
+            (body as { activeDoctors: number }).activeDoctors,
+          ).toBeGreaterThanOrEqual(2);
+        });
+      await http
+        .get(adminList)
+        .set('Authorization', admin)
+        .query({
+          doctor: suffix,
+          from: '2090-12-02',
+          to: '2090-12-02',
+          limit: 1,
+          page: 2,
+        })
+        .expect(200)
+        .expect(({ body }: { body: unknown }) => {
+          expect(body).toEqual({
+            timeZone: 'Africa/Cairo',
+            meta: { total: 2, limit: 1, page: 2, totalPages: 2 },
+            data: [
+              {
+                id: fixture.appointment.id,
+                appointmentDate: startsAt.toISOString(),
+                status: 'CONFIRMED',
+                doctorName: fixture.doctor.user.fullName,
+              },
+            ],
+          });
+        });
+      await http
+        .get(adminList)
+        .set('Authorization', admin)
+        .query({
+          from: '2090-12-03',
+          to: '2090-12-02',
+        })
+        .expect(400);
+      await http
+        .get(doctorOverview)
+        .set('Authorization', doctor)
+        .expect(200)
+        .expect(({ body }: { body: unknown }) => {
+          expect(body).toMatchObject({
+            schedule: { next: { id: fixture.appointment.id } },
+          });
+        });
+      await http
+        .get(apiPrefix + '/appointments')
+        .set('Authorization', other)
+        .query({ appointmentId: fixture.appointment.id })
+        .expect(200)
+        .expect(({ body }: { body: unknown }) => {
+          expect(body).toMatchObject({ data: [], meta: { total: 0 } });
+        });
+      await http
+        .get(apiPrefix + '/user')
+        .set('Authorization', admin)
+        .query({ search: suffix, role: 'DOCTOR', activity: 'active' })
+        .expect(200)
+        .expect(({ body }: { body: unknown }) => {
+          expect(body).toMatchObject({ total: 2 });
+        });
+    } finally {
+      await prisma.user.deleteMany({
+        where: {
+          id: {
+            in: [
+              fixture.admin.id,
+              fixture.patient.id,
+              fixture.doctor.user.id,
+              fixture.other.user.id,
+            ],
+          },
+        },
+      });
+      await prisma.specialty.delete({ where: { id: fixture.specialty.id } });
+    }
+  });
+
   it('shares rate-limit counters across independent Redis connections', async () => {
     const client = app.get(RedisService).client;
     if (!client) throw new Error('E2E tests require the local Redis instance.');
@@ -545,6 +698,27 @@ describe('Care API (e2e)', () => {
         .expect(200);
       expect(sendOtp).toHaveBeenCalledWith(mobile, expect.any(String));
       const code = sendOtp.mock.lastCall?.[1];
+      await server
+        .post(`${apiPrefix}/auth/verify-otp`)
+        .send({
+          mobile,
+          code: code === '000000' ? '111111' : '000000',
+          purpose: 'SIGN_IN',
+        })
+        .expect(400);
+      const otpWhere = { userId: patient.id, consumedAt: null };
+      await prisma.otpCode.updateMany({
+        where: otpWhere,
+        data: { expiresAt: new Date(Date.now() - 1000) },
+      });
+      await server
+        .post(`${apiPrefix}/auth/verify-otp`)
+        .send({ mobile, code, purpose: 'SIGN_IN' })
+        .expect(400);
+      await prisma.otpCode.updateMany({
+        where: otpWhere,
+        data: { expiresAt: new Date(Date.now() + 60_000) },
+      });
       const login = await server
         .post(`${apiPrefix}/auth/verify-otp`)
         .send({ mobile, code, purpose: 'SIGN_IN' })

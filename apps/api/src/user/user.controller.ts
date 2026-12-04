@@ -18,7 +18,6 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { Roles } from 'src/common/decorators/roles.decorator';
-import { PaginationQueryDto } from 'src/common/dto/pagination-query.dto';
 import { Role } from 'src/common/enums/role.enum';
 import { JwtAuthGuard } from 'src/common/guards/jwt-auth.guard';
 import { RolesGuard } from 'src/common/guards/roles.guard';
@@ -28,6 +27,7 @@ import {
 } from 'src/common/interfaces/authenticated-request.interface';
 import { CreateUserDto } from './dto/create-user.dto';
 import { UpdateUserDto } from './dto/update-user.dto';
+import { UserListQueryDto } from './dto/user-list-query.dto';
 import { UsersService } from './user.service';
 
 @ApiTags('Users (Doctors & Patients)')
@@ -47,10 +47,15 @@ export class UserController {
   @Get()
   @Roles(Role.ADMIN)
   @ApiOperation({ summary: 'Get all users with pagination (Admin only)' })
-  async findAll(@Query() query: PaginationQueryDto) {
+  async findAll(@Query() query: UserListQueryDto) {
     const pageNumber = query.page ?? 1;
     const limitNumber = query.limit ?? 10;
-    return this.userService.findAll(pageNumber, limitNumber);
+    const { role, activity, search } = query;
+    return this.userService.findAll(pageNumber, limitNumber, {
+      role,
+      activity,
+      search,
+    });
   }
 
   @Get('mobile/:mobile')

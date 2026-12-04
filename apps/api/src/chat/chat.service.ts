@@ -1,11 +1,18 @@
 import {
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
   NotFoundException,
   Optional,
 } from '@nestjs/common';
-import { MessageType, NotificationType, Prisma } from '@prisma/client';
+import {
+  AppointmentStatus,
+  MessageType,
+  NotificationType,
+  PaymentStatus,
+  Prisma,
+} from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { NotificationsService } from '../notifications/notifications.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -14,7 +21,7 @@ import {
   StorageService,
   validateAttachmentMagicBytes,
 } from '../storage/storage.service';
-import { ChatBroker } from './chat.broker';
+import { ChatBroker, type ConversationStatusEvent } from './chat.broker';
 import type {
   ListMessagesQueryDto,
   PresignAttachmentDto,
@@ -22,6 +29,88 @@ import type {
 } from './dto/chat.dto';
 
 type Tx = Prisma.TransactionClient;
+
+const CALL_EARLY_WINDOW_MS = 5 * 60_000;
+const CALL_DURATION_WINDOW_MS = 30 * 60_000;
+
+export interface ConversationAccess {
+  canSendMessages: boolean;
+  closedReason: 'CONSULTATION_ENDED' | null;
+  activeAppointmentId: string | null;
+  activeAppointmentDate: string | null;
+  activeAppointmentStatus: AppointmentStatus | null;
+}
+
+export interface ConsultationChatUpdate {
+  conversationId: string;
+  recipients: string[];
+  systemMessage: Prisma.MessageGetPayload<{
+    select: typeof messageSelect;
+  }> | null;
+  access: ConversationAccess;
+}
+
+interface ActiveAppointmentSummary {
+  id: string;
+  patientId: string;
+  doctorProfileId: string;
+  appointmentDate: Date;
+  status: AppointmentStatus;
+}
+
+function activeConsultationWhere(
+  patientId: string,
+  doctorProfileId: string,
+  now: Date,
+): Prisma.AppointmentWhereInput {
+  return {
+    patientId,
+    doctorProfileId,
+    status: {
+      in: [AppointmentStatus.CONFIRMED, AppointmentStatus.RESCHEDULED],
+    },
+    payment: { status: PaymentStatus.COMPLETED },
+    appointmentDate: {
+      gt: new Date(now.getTime() - CALL_DURATION_WINDOW_MS),
+    },
+  };
+}
+
+function computeConversationAccess(
+  appointments: Pick<
+    ActiveAppointmentSummary,
+    'id' | 'appointmentDate' | 'status'
+  >[],
+  nowMs: number,
+): ConversationAccess {
+  const valid = appointments.filter(
+    (item) => item.appointmentDate.getTime() + CALL_DURATION_WINDOW_MS > nowMs,
+  );
+  if (!valid.length) {
+    return {
+      canSendMessages: false,
+      closedReason: 'CONSULTATION_ENDED',
+      activeAppointmentId: null,
+      activeAppointmentDate: null,
+      activeAppointmentStatus: null,
+    };
+  }
+  const inWindow = valid.find((item) => {
+    const start = item.appointmentDate.getTime();
+    return (
+      nowMs >= start - CALL_EARLY_WINDOW_MS &&
+      nowMs < start + CALL_DURATION_WINDOW_MS
+    );
+  });
+  const chosen = inWindow ?? valid[0];
+  return {
+    canSendMessages: true,
+    closedReason: null,
+    activeAppointmentId: chosen.id,
+    activeAppointmentDate: chosen.appointmentDate.toISOString(),
+    activeAppointmentStatus: chosen.status,
+  };
+}
 
 const conversationSelect = {
   id: true,
@@ -112,7 +201,13 @@ export class ChatService {
         id: true,
         patientId: true,
         doctorProfileId: true,
-        doctorProfile: { select: { userId: true } },
+        patient: { select: { fullName: true } },
+        doctorProfile: {
+          select: {
+            userId: true,
+            user: { select: { fullName: true } },
+          },
+        },
       },
     });
     if (!conversation) {
@@ -125,6 +220,171 @@ export class ChatService {
     return { conversation, recipientId };
   }
 
+  private async dbNow(client: Tx | PrismaService = this.prisma): Promise<Date> {
+    if (typeof client.$queryRaw === 'function') {
+      const rows = await client.$queryRaw<
+        { now: Date }[]
+      >`SELECT UTC_TIMESTAMP(3) AS now`;
+      if (rows?.[0]?.now) return rows[0].now;
+    }
+    return new Date();
+  }
+
+  async assertActiveConsultation(
+    patientId: string,
+    doctorProfileId: string,
+    client: Tx | PrismaService = this.prisma,
+    now?: Date,
+  ) {
+    const currentTime = now ?? (await this.dbNow(client));
+    const active = await client.appointment.findFirst({
+      where: activeConsultationWhere(patientId, doctorProfileId, currentTime),
+      select: { id: true },
+    });
+    if (!active) {
+      throw new ConflictException({
+        code: 'CONSULTATION_ENDED',
+        message:
+          'This consultation has ended. Sending new messages and attachments is closed until a new appointment is booked.',
+      });
+    }
+    return active;
+  }
+
+  async assertCanMessage(conversationId: string, userId: string) {
+    const membership = await this.assertMember(conversationId, userId);
+    await this.assertActiveConsultation(
+      membership.conversation.patientId,
+      membership.conversation.doctorProfileId,
+    );
+    return membership;
+  }
+
+  async recordConsultationEndedInTx(
+    tx: Tx,
+    input: {
+      patientId: string;
+      doctorProfileId: string;
+      appointmentId: string;
+      actorUserId: string;
+      reason: 'COMPLETED' | 'CANCELLED';
+      now: Date;
+    },
+  ): Promise<ConsultationChatUpdate | null> {
+    const conversation = await tx.conversation.findUnique({
+      where: {
+        patientId_doctorProfileId: {
+          patientId: input.patientId,
+          doctorProfileId: input.doctorProfileId,
+        },
+      },
+      select: {
+        id: true,
+        patientId: true,
+        doctorProfile: { select: { userId: true } },
+      },
+    });
+    if (!conversation) return null;
+
+    await tx.$queryRaw`SELECT id FROM Conversation WHERE id = ${conversation.id} FOR UPDATE`;
+
+    const remaining = await tx.appointment.findMany({
+      where: activeConsultationWhere(
+        input.patientId,
+        input.doctorProfileId,
+        input.now,
+      ),
+      select: { id: true, appointmentDate: true, status: true },
+      orderBy: [{ appointmentDate: 'asc' }, { id: 'asc' }],
+    });
+    const access = computeConversationAccess(remaining, input.now.getTime());
+
+    let systemBody: string | null = null;
+    if (input.reason === 'COMPLETED') {
+      systemBody = access.canSendMessages
+        ? 'The doctor completed an appointment. Chat remains open for your other confirmed appointment.'
+        : 'The doctor ended this consultation. New messages and audio/video calls are now closed.';
+    } else if (!access.canSendMessages) {
+      systemBody =
+        'This appointment was cancelled. New messages and audio/video calls are closed until a new appointment is booked.';
+    }
+
+    let systemMessage: Prisma.MessageGetPayload<{
+      select: typeof messageSelect;
+    }> | null = null;
+    if (systemBody) {
+      const clientMessageId =
+        `sys_${input.reason.toLowerCase()}_${input.appointmentId}`.slice(0, 64);
+      const existing = await tx.message.findUnique({
+        where: {
+          conversationId_senderId_clientMessageId: {
+            conversationId: conversation.id,
+            senderId: input.actorUserId,
+            clientMessageId,
+          },
+        },
+        select: messageSelect,
+      });
+      if (!existing) {
+        const created = await tx.message.create({
+          data: {
+            conversationId: conversation.id,
+            senderId: input.actorUserId,
+            clientMessageId,
+            type: MessageType.SYSTEM,
+            body: systemBody,
+          },
+          select: messageSelect,
+        });
+        await tx.conversation.update({
+          where: { id: conversation.id },
+          data: { lastMessageAt: created.createdAt },
+        });
+        systemMessage = created;
+      }
+    }
+
+    return {
+      conversationId: conversation.id,
+      recipients: [conversation.patientId, conversation.doctorProfile.userId],
+      systemMessage,
+      access,
+    };
+  }
+
+  publishConversationUpdate(update: ConsultationChatUpdate) {
+    if (update.systemMessage) {
+      this.broker.emitMessage(
+        update.conversationId,
+        update.recipients,
+        update.systemMessage,
+      );
+    }
+    const statusEvent: ConversationStatusEvent = {
+      conversationId: update.conversationId,
+      ...update.access,
+    };
+    this.broker.emitConversationStatus(update.recipients, statusEvent);
+  }
+
+  publishConversationReopened(input: {
+    conversationId: string;
+    patientId: string;
+    doctorUserId: string;
+    appointmentId: string;
+    appointmentDate: Date;
+    appointmentStatus: AppointmentStatus;
+  }) {
+    this.broker.emitConversationStatus([input.patientId, input.doctorUserId], {
+      conversationId: input.conversationId,
+      canSendMessages: true,
+      closedReason: null,
+      activeAppointmentId: input.appointmentId,
+      activeAppointmentDate: input.appointmentDate.toISOString(),
+      activeAppointmentStatus: input.appointmentStatus,
+    });
+  }
+
   async listConversations(userId: string) {
     const rows = await this.prisma.conversation.findMany({
       where: {
@@ -134,11 +394,53 @@ export class ChatService {
       orderBy: [{ lastMessageAt: 'desc' }, { updatedAt: 'desc' }],
       take: 50,
     });
+
+    const now = await this.dbNow();
+    const activeByPair = new Map<string, ActiveAppointmentSummary[]>();
+    if (rows.length) {
+      const activeAppointments = await this.prisma.appointment.findMany({
+        where: {
+          status: {
+            in: [AppointmentStatus.CONFIRMED, AppointmentStatus.RESCHEDULED],
+          },
+          payment: { status: PaymentStatus.COMPLETED },
+          appointmentDate: {
+            gt: new Date(now.getTime() - CALL_DURATION_WINDOW_MS),
+          },
+          OR: rows.map((row) => ({
+            patientId: row.patientId,
+            doctorProfileId: row.doctorProfileId,
+          })),
+        },
+        select: {
+          id: true,
+          patientId: true,
+          doctorProfileId: true,
+          appointmentDate: true,
+          status: true,
+        },
+        orderBy: [{ appointmentDate: 'asc' }, { id: 'asc' }],
+      });
+      for (const item of activeAppointments) {
+        const key = `${item.patientId}:${item.doctorProfileId}`;
+        const list = activeByPair.get(key) ?? [];
+        list.push(item);
+        activeByPair.set(key, list);
+      }
+    }
+
+    const nowMs = now.getTime();
     return {
-      data: rows.map(({ messages, ...rest }) => ({
-        ...rest,
-        lastMessage: messages[0] ?? null,
-      })),
+      data: rows.map(({ messages, ...rest }) => {
+        const pairAppointments =
+          activeByPair.get(`${rest.patientId}:${rest.doctorProfileId}`) ?? [];
+        const access = computeConversationAccess(pairAppointments, nowMs);
+        return {
+          ...rest,
+          ...access,
+          lastMessage: messages[0] ?? null,
+        };
+      }),
     };
   }
 
@@ -196,7 +498,11 @@ export class ChatService {
     conversationId: string,
     dto: PresignAttachmentDto,
   ) {
-    await this.assertMember(conversationId, userId);
+    const { conversation } = await this.assertMember(conversationId, userId);
+    await this.assertActiveConsultation(
+      conversation.patientId,
+      conversation.doctorProfileId,
+    );
     const sanitizedName = dto.fileName.replace(/[^\w.\- ]+/g, '_').trim();
     if (!sanitizedName) {
       throw new BadRequestException('Invalid file name.');
@@ -241,7 +547,7 @@ export class ChatService {
     conversationId: string,
     attachmentId: string,
   ) {
-    await this.assertMember(conversationId, userId);
+    const { conversation } = await this.assertMember(conversationId, userId);
     const attachment = await this.prisma.messageAttachment.findFirst({
       where: {
         id: attachmentId,
@@ -266,6 +572,19 @@ export class ChatService {
         sizeBytes: attachment.sizeBytes,
         uploadedAt: attachment.uploadedAt,
       };
+    }
+
+    try {
+      await this.assertActiveConsultation(
+        conversation.patientId,
+        conversation.doctorProfileId,
+      );
+    } catch (error) {
+      await this.storage.deleteObject(attachment.objectKey).catch(() => {});
+      await this.prisma.messageAttachment.deleteMany({
+        where: { id: attachment.id, uploadedAt: null },
+      });
+      throw error;
     }
 
     const inspected = await this.storage.inspectObject(attachment.objectKey);
@@ -342,10 +661,15 @@ export class ChatService {
       );
     }
 
-    const { recipientId } = await this.assertMember(conversationId, userId);
+    const { conversation, recipientId } = await this.assertMember(
+      conversationId,
+      userId,
+    );
 
     const outcome = await this.prisma.$transaction(
       async (tx) => {
+        // Serialize sends before checking retries or consuming attachments.
+        await tx.$queryRaw`SELECT id FROM Conversation WHERE id = ${conversationId} FOR UPDATE`;
         const existing = await tx.message.findUnique({
           where: {
             conversationId_senderId_clientMessageId: {
@@ -357,8 +681,24 @@ export class ChatService {
           select: messageSelect,
         });
         if (existing) {
+          if (
+            existing.body !== trimmedBody ||
+            (existing.attachment?.id ?? null) !== (dto.attachmentId ?? null)
+          ) {
+            throw new ConflictException({
+              code: 'MESSAGE_ID_REUSED',
+              message:
+                'This message ID was already used for different content.',
+            });
+          }
           return { message: existing, deduplicated: true };
         }
+
+        await this.assertActiveConsultation(
+          conversation.patientId,
+          conversation.doctorProfileId,
+          tx,
+        );
 
         if (dto.attachmentId) {
           const validAttachment = await tx.messageAttachment.findFirst({
@@ -426,14 +766,30 @@ export class ChatService {
     if (!outcome.deduplicated) {
       this.broker.emitMessage(conversationId, recipientId, outcome.message);
       if (this.notifications) {
+        const senderName =
+          conversation.patientId === userId
+            ? conversation.patient?.fullName
+            : conversation.doctorProfile.user?.fullName;
+        const isImage = Boolean(
+          outcome.message.attachment?.mimeType.startsWith('image/'),
+        );
+        const notificationMessage = trimmedBody
+          ? senderName
+            ? `${senderName}: ${trimmedBody.slice(0, 120)}`
+            : trimmedBody.slice(0, 140)
+          : senderName
+            ? isImage
+              ? `${senderName} sent an image`
+              : `${senderName} sent an attachment`
+            : isImage
+              ? 'Sent an image'
+              : 'Sent an attachment';
         await this.notifications
           .createNotification({
             userId: recipientId,
             type: NotificationType.NEW_MESSAGE,
             title: 'New message',
-            message: trimmedBody
-              ? trimmedBody.slice(0, 140)
-              : 'Sent an attachment',
+            message: notificationMessage,
             data: {
               conversationId,
               messageId: outcome.message.id,

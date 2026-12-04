@@ -80,6 +80,63 @@ describe('PaymobStrategy', () => {
     });
   });
 
+  it('ignores non-transaction Paymob webhook events like TOKEN cleanly', () => {
+    expect(
+      strategy.verifyCallback(
+        { type: 'TOKEN', obj: { id: 1, token: 'tok' } },
+        undefined,
+      ),
+    ).toBeNull();
+  });
+
+  it('accepts Intention-style transaction envelopes with body hmac', () => {
+    expect(
+      strategy.verifyCallback(
+        {
+          type: 'TRANSACTION',
+          transaction: callback.obj,
+          hmac: signature,
+        },
+        undefined,
+      ),
+    ).toMatchObject({
+      id: '2556706',
+      orderId: '4778239',
+      successful: true,
+      isCapture: true,
+    });
+  });
+
+  it('reads an order transaction via Paymob inquiry and returns null on 404', async () => {
+    const fetchMock = jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ token: 'bearer-token' }))
+      .mockResolvedValueOnce(
+        Response.json({
+          ...callback.obj,
+          order: {
+            id: 4778239,
+            merchant_order_id: 'ba2838c7-6f25-4714-85dc-fa1fffffc9ad',
+          },
+        }),
+      );
+    await expect(
+      strategy.readOrderTransaction('4778239'),
+    ).resolves.toMatchObject({
+      id: '2556706',
+      orderId: '4778239',
+      merchantOrderId: 'ba2838c7-6f25-4714-85dc-fa1fffffc9ad',
+      successful: true,
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    jest
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({ token: 'bearer-token' }))
+      .mockResolvedValueOnce(new Response('not found', { status: 404 }));
+    await expect(strategy.readOrderTransaction('999999')).resolves.toBeNull();
+  });
+
   it('rejects a transaction whose amount changed after signing', () => {
     expect(() =>
       strategy.verifyCallback(
@@ -99,6 +156,43 @@ describe('PaymobStrategy', () => {
     expect(() => production.assertConfigured()).toThrow(
       'Paymob checkout is unavailable.',
     );
+  });
+
+  it('uses sandbox credentials and the official Paymob origin on staging', async () => {
+    const staging = new PaymobStrategy(
+      new ConfigService({
+        ...config,
+        NODE_ENV: 'production',
+        CURE_DEPLOYMENT_ENV: 'staging',
+        PAYMOB_API_URL: 'http://127.0.0.1:3333',
+      }),
+    );
+    const fetchCall = jest.spyOn(globalThis, 'fetch').mockResolvedValue(
+      Response.json({
+        intention_order_id: 42,
+        client_secret: 'mock-checkout-token',
+        special_reference: 'staging-payment',
+      }),
+    );
+    await expect(
+      staging.createCheckout({
+        paymentId: 'staging-payment',
+        amount: 100,
+        expiresIn: 600,
+        fullName: 'Test Patient',
+        mobile: '+201000000000',
+        email: 'demo@example.test',
+      }),
+    ).resolves.toMatchObject({ orderId: '42' });
+    const [url, init] = fetchCall.mock.calls[0];
+    expect(url).toBeInstanceOf(URL);
+    expect((url as URL).href).toBe('https://accept.paymob.com/v1/intention/');
+    expect(new Headers(init?.headers).get('authorization')).toBe(
+      `Token ${config.PAYMOB_SECRET_KEY}`,
+    );
+    expect(staging.verifyCallback(callback, signature)).toMatchObject({
+      successful: true,
+    });
   });
 
   it('creates a checkout link on the documented Paymob host and uses EGP minor units', async () => {
@@ -134,7 +228,7 @@ describe('PaymobStrategy', () => {
     });
   });
 
-  it('throws PaymobRejectedException when Paymob returns a non-2xx HTTP status', async () => {
+  it('throws PaymobRejectedException for a definitive intention rejection', async () => {
     jest
       .spyOn(globalThis, 'fetch')
       .mockResolvedValue(new Response('bad request', { status: 400 }));
@@ -149,4 +243,22 @@ describe('PaymobStrategy', () => {
       }),
     ).rejects.toThrow(PaymobRejectedException);
   });
+  it.each([429, 500, 502, 503])(
+    'keeps uncertain HTTP %s outcomes distinct from definitive rejections',
+    async (status) => {
+      jest
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValue(new Response(null, { status }));
+      await expect(
+        strategy.createCheckout({
+          paymentId: 'payment-id',
+          amount: 12550,
+          expiresIn: 600,
+          fullName: 'Test Patient',
+          mobile: '+201000000000',
+          email: 'demo@example.test',
+        }),
+      ).rejects.toThrow('Paymob did not confirm the request');
+    },
+  );
 });

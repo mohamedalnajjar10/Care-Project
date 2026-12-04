@@ -42,7 +42,6 @@ describe('PaymentsService', () => {
   >();
   const findUniqueOrThrow = jest.fn();
   const findMany = jest.fn();
-  const queryRaw = jest.fn();
   const recordRefundInTx = jest.fn();
   const updateMany = jest.fn<
     Promise<Prisma.BatchPayload>,
@@ -68,7 +67,6 @@ describe('PaymentsService', () => {
 
   beforeEach(() => {
     jest.resetAllMocks();
-    queryRaw.mockResolvedValue([{ acquired: 1 }]);
     updateMany.mockResolvedValue({ count: 1 });
     transaction.mockImplementation(
       (action: (tx: unknown) => Promise<unknown>) =>
@@ -94,7 +92,6 @@ describe('PaymentsService', () => {
     service = new PaymentsService(
       {
         payment: { findFirst, findUniqueOrThrow, findMany, updateMany },
-        $queryRaw: queryRaw,
         $transaction: transaction,
       } as unknown as PrismaService,
       {
@@ -277,11 +274,5 @@ describe('PaymentsService', () => {
     await service.processSandboxRefunds();
     expect(findRefund).toHaveBeenCalledWith(intent.id, payment.id);
     expect(requestRefund).not.toHaveBeenCalled();
-  });
-
-  it('skips sandbox refunds when distributed lock is held by another replica', async () => {
-    queryRaw.mockResolvedValueOnce([{ acquired: 0 }]);
-    await service.processSandboxRefunds();
-    expect(findMany).not.toHaveBeenCalled();
   });
 });

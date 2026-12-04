@@ -1,3 +1,9 @@
+import { validateCallsIceConfig } from './calls/ice-servers';
+import {
+  paymobKeyMode,
+  readPaymobSettings,
+} from './payments/paymob-configuration';
+
 function requireStrongSecret(
   env: Record<string, unknown>,
   key: string,
@@ -32,6 +38,8 @@ function validateIntRange(
 export function validateConfiguration(env: Record<string, unknown>) {
   validateIntRange(env, 'BOOKING_PENDING_CAP', 1, 20);
   validateIntRange(env, 'BOOKING_HOLD_MINUTES', 1, 120);
+  validateCallsIceConfig(env);
+  paymobKeyMode(env.NODE_ENV, env.CURE_DEPLOYMENT_ENV);
 
   if (env.NODE_ENV !== 'production') return env;
 
@@ -86,30 +94,7 @@ export function validateConfiguration(env: Record<string, unknown>) {
   }
 
   if (env.PAYMENTS_PAYMOB === 'true') {
-    const secret = env.PAYMOB_SECRET_KEY;
-    if (typeof secret !== 'string' || !/(?:^|_)sk_?live_/.test(secret)) {
-      throw new Error('PAYMOB_SECRET_KEY must be a live Paymob secret key.');
-    }
-    for (const key of [
-      'PAYMOB_PUBLIC_KEY',
-      'PAYMOB_HMAC_SECRET',
-      'PAYMOB_API_KEY',
-    ]) {
-      if (typeof env[key] !== 'string' || !env[key]) {
-        throw new Error(`${key} is required when PAYMENTS_PAYMOB=true.`);
-      }
-    }
-    const integrationId = Number(env.PAYMOB_INTEGRATION_ID);
-    if (!Number.isSafeInteger(integrationId) || integrationId < 1) {
-      throw new Error('PAYMOB_INTEGRATION_ID must be a positive integer.');
-    }
-    const webhookUrl =
-      typeof env.PAYMOB_WEBHOOK_URL === 'string'
-        ? URL.parse(env.PAYMOB_WEBHOOK_URL)
-        : null;
-    if (!webhookUrl || webhookUrl.protocol !== 'https:') {
-      throw new Error('PAYMOB_WEBHOOK_URL must be a valid https URL.');
-    }
+    readPaymobSettings((key) => env[key]);
   }
 
   if (env.STORAGE_PROVIDER === 's3') {

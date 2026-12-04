@@ -63,7 +63,21 @@ export async function proxy(request: NextRequest) {
     process.env.NEXT_PUBLIC_STORAGE_ORIGIN ||
     process.env.CURE_STORAGE_ORIGIN ||
     '';
-  const connectSources = ["'self'"];
+  const configuredLiveKit =
+    process.env.NEXT_PUBLIC_LIVEKIT_URL || process.env.LIVEKIT_URL || '';
+  const connectSources = [
+    "'self'",
+    'https://*.livekit.cloud',
+    'wss://*.livekit.cloud',
+  ];
+  if (configuredLiveKit) {
+    try {
+      const parsed = new URL(configuredLiveKit);
+      connectSources.push(`https://${parsed.host}`, `wss://${parsed.host}`);
+    } catch {
+      // Ignore malformed optional URL
+    }
+  }
   if (development) {
     connectSources.push(
       'ws:',

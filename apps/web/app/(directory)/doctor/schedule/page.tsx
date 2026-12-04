@@ -1,19 +1,25 @@
 import type { Metadata } from 'next';
-import { redirect } from 'next/navigation';
-import { DoctorSchedule } from '../../../../components/doctor-schedule';
 import {
-  accessToken,
-  refreshToken,
-  sessionRole,
-} from '../../../../lib/server-api';
+  DashboardWorkspace,
+  WorkspaceDenied,
+} from '../../../../components/dashboard-workspace';
+import { DoctorSchedule } from '../../../../components/doctor-schedule';
+import { workspaceAccess } from '../../../../lib/dashboard-server';
 
-export const metadata: Metadata = { title: 'Doctor schedule' };
+export const metadata: Metadata = { title: 'Booking availability' };
+const path = '/doctor/schedule';
 
 export default async function DoctorSchedulePage() {
-  if (!(await accessToken()) && !(await refreshToken())) {
-    redirect('/sign-in?next=%2Fdoctor%2Fschedule');
-  }
-  const role = await sessionRole();
-  const restricted = role !== undefined && role !== 'DOCTOR';
-  return <DoctorSchedule restricted={restricted} />;
+  const access = await workspaceAccess('DOCTOR', path);
+  if ('status' in access)
+    return <WorkspaceDenied role="doctor" status={access.status} />;
+  return (
+    <DashboardWorkspace
+      role="doctor"
+      current={path}
+      title="Booking availability"
+    >
+      <DoctorSchedule restricted={false} />
+    </DashboardWorkspace>
+  );
 }

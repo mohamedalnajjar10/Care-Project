@@ -62,12 +62,20 @@ export function safeDestination(value: string | null): string {
   if (parsed.origin !== 'http://cure.local') return '/doctors';
   if (
     parsed.pathname === '/doctors' ||
-    parsed.pathname === '/appointments'
+    parsed.pathname === '/appointments' ||
+    parsed.pathname === '/doctor/appointments' ||
+    parsed.pathname === '/admin/appointments' ||
+    parsed.pathname === '/admin/settlements' ||
+    parsed.pathname === '/admin/users' ||
+    parsed.pathname === '/admin/specialties'
   ) {
     return parsed.pathname + parsed.search;
   }
   if (
     parsed.pathname === '/favorites' ||
+    parsed.pathname === '/profile' ||
+    parsed.pathname === '/admin' ||
+    parsed.pathname === '/doctor' ||
     parsed.pathname === '/messages' ||
     parsed.pathname === '/notifications' ||
     parsed.pathname === '/doctor/schedule' ||

@@ -9,6 +9,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
+import { CallsService } from '../src/calls/calls.service';
 import { PaymobStrategy } from '../src/payments/strategies/paymob.strategy';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { configureSocketAdapter } from '../src/redis/socket.adapter';
@@ -322,20 +323,19 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
       await new Promise((r) => setTimeout(r, 150));
 
       const cid = randomUUID();
-      const firstSend = await server
-        .post(`${prefix}/chat/conversations/${conversationId}/messages`)
-        .set('Authorization', bearer(setup.patient.id))
-        .send({ clientMessageId: cid, body: 'Hello Dr. E2E' })
-        .expect(201);
-      // Idempotent replay
-      const secondSend = await server
-        .post(`${prefix}/chat/conversations/${conversationId}/messages`)
-        .set('Authorization', bearer(setup.patient.id))
-        .send({ clientMessageId: cid, body: 'Hello Dr. E2E' })
-        .expect(201);
+      const sendMessage = (body: string) =>
+        server
+          .post(`${prefix}/chat/conversations/${conversationId}/messages`)
+          .set('Authorization', bearer(setup.patient.id))
+          .send({ clientMessageId: cid, body });
+      const [firstSend, secondSend] = await Promise.all([
+        sendMessage('Hello Dr. E2E').expect(201),
+        sendMessage('Hello Dr. E2E').expect(201),
+      ]);
       expect((secondSend.body as { id: string }).id).toBe(
         (firstSend.body as { id: string }).id,
       );
+      await sendMessage('Different body').expect(409);
       await expect(receivedRealtime).resolves.toMatchObject({
         body: 'Hello Dr. E2E',
       });
@@ -393,13 +393,39 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
         .set('Authorization', bearer(setup.outsider.id))
         .send({ callType: CallType.VIDEO })
         .expect(404);
-      const startCallRes = await server
-        .post(`${prefix}/calls/appointments/${setup.appointment.id}/start`)
-        .set('Authorization', bearer(setup.patient.id))
-        .send({ callType: CallType.VIDEO })
-        .expect(200);
-      const callId = (startCallRes.body as { session: { id: string } }).session
-        .id;
+      const startCall = (userId: string) =>
+        server
+          .post(`${prefix}/calls/appointments/${setup.appointment.id}/start`)
+          .set('Authorization', bearer(userId))
+          .send({ callType: CallType.VIDEO })
+          .expect(200);
+      const [startCallRes, concurrentCallRes] = await Promise.all([
+        startCall(setup.patient.id),
+        startCall(setup.doctor.id),
+      ]);
+      expect(
+        (concurrentCallRes.body as { session: { id: string } }).session.id,
+      ).toBe((startCallRes.body as { session: { id: string } }).session.id);
+      const startBody = startCallRes.body as {
+        session: { id: string };
+        credentials: {
+          provider: string;
+          turnConfigured: boolean;
+          expiresAt: string;
+          iceServers: { urls: string | string[] }[];
+        };
+      };
+      expect(startBody.credentials).toMatchObject({
+        provider: 'webrtc',
+        turnConfigured: false,
+      });
+      expect(Date.parse(startBody.credentials.expiresAt)).toBeGreaterThan(
+        Date.now(),
+      );
+      expect(startBody.credentials.iceServers.length).toBeGreaterThan(0);
+      expect(startBody.credentials).not.toHaveProperty('token');
+
+      const callId = startBody.session.id;
       await server
         .post(`${prefix}/calls/${callId}/join`)
         .set('Authorization', bearer(setup.doctor.id))
@@ -407,6 +433,119 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
         .expect(({ body }) =>
           expect(body).toMatchObject({ session: { status: 'ACTIVE' } }),
         );
+
+      // WebSocket /calls signaling: room join, non-participant rejection, ready + offer relay
+      const [patientWsRes, doctorWsRes, outsiderWsRes] = await Promise.all([
+        server
+          .post(`${prefix}/auth/ws-ticket`)
+          .set('Authorization', bearer(setup.patient.id))
+          .expect(200),
+        server
+          .post(`${prefix}/auth/ws-ticket`)
+          .set('Authorization', bearer(setup.doctor.id))
+          .expect(200),
+        server
+          .post(`${prefix}/auth/ws-ticket`)
+          .set('Authorization', bearer(setup.outsider.id))
+          .expect(200),
+      ]);
+      const baseWsUrl = await app.getUrl();
+      const patientCallSocket = io(`${baseWsUrl}/calls`, {
+        auth: { ticket: (patientWsRes.body as { ticket: string }).ticket },
+        autoConnect: false,
+        reconnection: false,
+      });
+      const doctorCallSocket = io(`${baseWsUrl}/calls`, {
+        auth: { ticket: (doctorWsRes.body as { ticket: string }).ticket },
+        autoConnect: false,
+        reconnection: false,
+      });
+      const outsiderCallSocket = io(`${baseWsUrl}/calls`, {
+        auth: { ticket: (outsiderWsRes.body as { ticket: string }).ticket },
+        autoConnect: false,
+        reconnection: false,
+      });
+
+      try {
+        await Promise.all([
+          new Promise<void>((resolve, reject) => {
+            patientCallSocket.once('connect', resolve);
+            patientCallSocket.once('connect_error', reject);
+            patientCallSocket.connect();
+          }),
+          new Promise<void>((resolve, reject) => {
+            doctorCallSocket.once('connect', resolve);
+            doctorCallSocket.once('connect_error', reject);
+            doctorCallSocket.connect();
+          }),
+          new Promise<void>((resolve, reject) => {
+            outsiderCallSocket.once('connect', resolve);
+            outsiderCallSocket.once('connect_error', reject);
+            outsiderCallSocket.connect();
+          }),
+        ]);
+
+        await patientCallSocket.emitWithAck('joinCall', { callId });
+        await doctorCallSocket.emitWithAck('joinCall', { callId });
+
+        const outsiderRejected = new Promise<unknown>((resolve) => {
+          outsiderCallSocket.once('exception', resolve);
+        });
+        outsiderCallSocket.emit('joinCall', { callId });
+        await expect(outsiderRejected).resolves.toMatchObject({
+          status: 'error',
+        });
+
+        const offerReceived = new Promise<unknown>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error('Calls signal timed out')),
+            4000,
+          );
+          doctorCallSocket.once('signal', (packet: unknown) => {
+            clearTimeout(timer);
+            resolve(packet);
+          });
+        });
+        patientCallSocket.emit('signal', {
+          callId,
+          signal: {
+            type: 'offer',
+            sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n',
+          },
+        });
+        await expect(offerReceived).resolves.toMatchObject({
+          callId,
+          fromUserId: setup.patient.id,
+          signal: {
+            type: 'offer',
+            sdp: 'v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n',
+          },
+        });
+        await prisma.callSession.update({
+          where: { id: callId },
+          data: { expiresAt: new Date(Date.now() - 1000) },
+        });
+        await server
+          .post(`${prefix}/calls/${callId}/join`)
+          .set('Authorization', bearer(setup.doctor.id))
+          .expect(409);
+
+        const expiredEvents = [patientCallSocket, doctorCallSocket].map(
+          (socket) =>
+            new Promise<unknown>((resolve) =>
+              socket.once('call:state', resolve),
+            ),
+        );
+        await app.get(CallsService).expireStaleCalls();
+        for (const event of await Promise.all(expiredEvents)) {
+          expect(event).toMatchObject({ id: callId, status: 'ENDED' });
+        }
+      } finally {
+        patientCallSocket.disconnect();
+        doctorCallSocket.disconnect();
+        outsiderCallSocket.disconnect();
+      }
+
       await server
         .post(`${prefix}/calls/${callId}/end`)
         .set('Authorization', bearer(setup.patient.id))
@@ -418,6 +557,130 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
         where: { id: setup.appointment.id },
       });
       expect(finalAppointment.status).toBe(AppointmentStatus.CONFIRMED);
+
+      // A room left open by an older deployment must not block a new visit.
+      const obsoleteRoom = await prisma.callSession.create({
+        data: {
+          appointmentId: setup.appointment.id,
+          initiatedById: setup.patient.id,
+          callType: CallType.VIDEO,
+          roomName: 'obsolete-' + randomUUID(),
+          expiresAt: new Date(
+            finalAppointment.appointmentDate.getTime() + 25 * 60_000,
+          ),
+        },
+      });
+      const nextCall = await startCall(setup.patient.id);
+      const nextCallId = (nextCall.body as { session: { id: string } }).session
+        .id;
+      expect(nextCallId).not.toBe(obsoleteRoom.id);
+      expect(
+        await prisma.callSession.findUnique({ where: { id: obsoleteRoom.id } }),
+      ).toMatchObject({ status: 'ENDED' });
+
+      // 4. Doctor ends consultation -> closes active calls, blocks new audio/video calls & chat messages, preserves read-only history
+      // Even if an older elapsed CONFIRMED appointment exists from hours ago, it must NOT keep chat open.
+      await prisma.appointment.create({
+        data: {
+          patientId: setup.patient.id,
+          doctorProfileId: setup.doctorProfile.id,
+          appointmentDate: new Date(Date.now() - 2 * 3_600_000),
+          status: AppointmentStatus.CONFIRMED,
+          quotedAmount: '200.00',
+          quotedCurrency: 'EGP',
+          payment: {
+            create: {
+              amount: '200.00',
+              currency: 'EGP',
+              paymentMethod: 'PAYMOB',
+              status: 'COMPLETED',
+              completedAt: new Date(Date.now() - 3 * 3_600_000),
+            },
+          },
+        },
+      });
+      await server
+        .post(`${prefix}/appointments/${setup.appointment.id}/complete`)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(403);
+      await server
+        .post(`${prefix}/appointments/${setup.appointment.id}/complete`)
+        .set('Authorization', bearer(setup.doctor.id))
+        .expect(201)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ status: 'COMPLETED' }),
+        );
+      await server
+        .post(`${prefix}/calls/${nextCallId}/join`)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(409);
+      await server
+        .post(`${prefix}/calls/appointments/${setup.appointment.id}/start`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({ callType: CallType.VIDEO })
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'CALL_APPOINTMENT_ENDED' }),
+        );
+      await server
+        .post(`${prefix}/calls/appointments/${setup.appointment.id}/start`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({ callType: CallType.AUDIO })
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'CALL_APPOINTMENT_ENDED' }),
+        );
+      await server
+        .post(`${prefix}/chat/conversations/${conversationId}/messages`)
+        .set('Authorization', bearer(setup.patient.id))
+        .send({
+          clientMessageId: randomUUID(),
+          body: 'Message after consultation ended',
+        })
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'CONSULTATION_ENDED' }),
+        );
+      await server
+        .post(
+          `${prefix}/chat/conversations/${conversationId}/attachments/presign`,
+        )
+        .set('Authorization', bearer(setup.patient.id))
+        .send({
+          fileName: 'after-close.png',
+          mimeType: 'image/png',
+          sizeBytes: 12,
+        })
+        .expect(409);
+      // Read-only history and past attachment downloads stay accessible
+      await server
+        .get(`${prefix}/chat/conversations`)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(200)
+        .expect(({ body }) => {
+          const items = (
+            body as {
+              data: { canSendMessages: boolean; closedReason: string | null }[];
+            }
+          ).data;
+          expect(items[0]).toMatchObject({
+            canSendMessages: false,
+            closedReason: 'CONSULTATION_ENDED',
+          });
+        });
+      await server
+        .get(`${prefix}/chat/conversations/${conversationId}/messages`)
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(200);
+      await server
+        .get(
+          `${prefix}/chat/conversations/${conversationId}/attachments/${presign.attachment.id}/download-url`,
+        )
+        .set('Authorization', bearer(setup.patient.id))
+        .expect(200);
+      expect(
+        await prisma.callSession.findUnique({ where: { id: nextCallId } }),
+      ).toMatchObject({ status: 'ENDED' });
     } finally {
       await prisma.user.deleteMany({
         where: {

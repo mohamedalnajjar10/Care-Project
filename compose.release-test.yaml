@@ -1,0 +1,88 @@
+# Disposable acceptance stack. All credentials below are synthetic.
+services:
+  mysql:
+    image: mysql:8.4
+    command: ["--lower-case-table-names=1"]
+    environment:
+      MYSQL_ROOT_PASSWORD: release-smoke-root
+      MYSQL_DATABASE: cure_release_test
+      MYSQL_USER: cure
+      MYSQL_PASSWORD: release-smoke-db
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.15.2
+    environment:
+      MEILI_MASTER_KEY: release-smoke-search-key
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:7700/health"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: migration
+    environment:
+      DATABASE_URL: mysql://cure:release-smoke-db@mysql:3306/cure_release_test
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      DATABASE_URL: mysql://cure:release-smoke-db@mysql:3306/cure_release_test
+      REDIS_URL: redis://redis:6379
+      MEILI_HOST: http://meilisearch:7700
+      MEILI_MASTER_KEY: release-smoke-search-key
+      FRONTEND_URL: https://web.example.test
+      CURE_DEPLOYMENT_ENV: staging
+      PAYMENTS_PAYMOB: 'true'
+      PAYMOB_SECRET_KEY: egy_sk_test_release_fixture
+      PAYMOB_PUBLIC_KEY: egy_pk_test_release_fixture
+      PAYMOB_HMAC_SECRET: release-smoke-signing-fixture
+      PAYMOB_API_KEY: release-smoke-account-fixture
+      PAYMOB_INTEGRATION_ID: '74'
+      PAYMOB_WEBHOOK_URL: https://api.example.test/api/v1/payments/webhooks/paymob
+      JWT_ACCESS_SECRET: release-smoke-access-000000000000000000000
+      JWT_REFRESH_SECRET: release-smoke-refresh-00000000000000000000
+      CURE_RATE_CLIENT_IP_SECRET: release-smoke-relay-0000000000000000000000
+      SMS_PROVIDER: http
+      SMS_API_URL: https://sms.example.test
+      SMS_API_KEY: release-smoke-no-delivery
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    environment:
+      CURE_API_URL: http://api:3000/api/v1
+      CURE_WEB_ORIGIN: https://web.example.test
+      CURE_RATE_CLIENT_IP_SECRET: release-smoke-relay-0000000000000000000000
+    depends_on:
+      api:
+        condition: service_healthy

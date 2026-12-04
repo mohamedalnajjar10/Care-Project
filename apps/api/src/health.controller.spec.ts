@@ -1,4 +1,5 @@
 import { ServiceUnavailableException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { HealthController } from './health.controller';
 import type { PrismaService } from './prisma/prisma.service';
 import type { RedisService } from './redis/redis.service';
@@ -8,10 +9,12 @@ describe('HealthController', () => {
   const query = jest.fn();
   const ping = jest.fn();
   const checkHealth = jest.fn();
+  const config = new ConfigService({ NODE_ENV: 'development' });
   const controller = new HealthController(
     { $queryRaw: query } as unknown as PrismaService,
     { ping } as unknown as RedisService,
     { checkHealth } as unknown as CareSearchIndexer,
+    config,
   );
 
   beforeEach(() => jest.resetAllMocks());
@@ -56,4 +59,24 @@ describe('HealthController', () => {
     );
     await expect(controller.ready()).rejects.toThrow('The API is not ready.');
   });
+
+  it.each(['down', 'disabled'])(
+    'rejects production readiness when Redis is %s',
+    async (status) => {
+      const production = new HealthController(
+        { $queryRaw: query } as unknown as PrismaService,
+        { ping } as unknown as RedisService,
+        { checkHealth } as unknown as CareSearchIndexer,
+        new ConfigService({ NODE_ENV: 'production' }),
+      );
+      query.mockResolvedValue([1]);
+      ping.mockResolvedValue(status);
+      checkHealth.mockResolvedValue('up');
+      await expect(production.ready()).rejects.toMatchObject({
+        status: 503,
+        response: { code: 'REDIS_UNAVAILABLE' },
+      });
+      expect(production.health()).toEqual({ status: 'ok' });
+    },
+  );
 });

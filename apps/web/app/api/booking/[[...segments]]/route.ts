@@ -28,7 +28,15 @@ export async function GET(request: NextRequest, { params }: Context) {
   }
   if (segments.length) return json({ message: 'Page not found.' }, 404);
   const query = new URLSearchParams({ limit: '10' });
-  for (const key of ['page', 'status']) {
+  for (const key of [
+    'page',
+    'status',
+    'from',
+    'to',
+    'period',
+    'appointmentId',
+    'view',
+  ]) {
     const value = request.nextUrl.searchParams.get(key);
     if (value) query.set(key, value);
   }
@@ -44,6 +52,39 @@ async function mutate(request: NextRequest, { params }: Context) {
   if (!token) return json({ message: 'Please sign in.' }, 401);
   const { segments = [] } = await params;
   const [id, action] = segments;
+  if (
+    request.method === 'POST' &&
+    segments.length === 1 &&
+    segments[0] === 'verify-payment'
+  ) {
+    let parsed: Record<string, unknown> = {};
+    try {
+      const raw = await request.text();
+      if (raw) {
+        const candidate: unknown = JSON.parse(raw);
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsed = candidate as Record<string, unknown>;
+        }
+      }
+    } catch {
+      return json({ message: 'Invalid verification payload.' }, 400);
+    }
+    const payload: Record<string, string> = {};
+    if (typeof parsed.transactionId === 'string' && /^\d{1,20}$/.test(parsed.transactionId)) {
+      payload.transactionId = parsed.transactionId;
+    }
+    if (typeof parsed.orderId === 'string' && /^\d{1,20}$/.test(parsed.orderId)) {
+      payload.orderId = parsed.orderId;
+    }
+    if (typeof parsed.appointmentId === 'string' && uuidPattern.test(parsed.appointmentId)) {
+      payload.appointmentId = parsed.appointmentId;
+    }
+    return upstream('/payments/paymob/verify', {
+      method: 'POST',
+      headers: { ...bearer(token), 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
   if (request.method === 'POST' && segments.length === 2 && uuidPattern.test(id) && action === 'payment') {
     return upstream('/payments/paymob/checkout', {
       method: 'POST',
