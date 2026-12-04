@@ -14,6 +14,7 @@ import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
+import { PaymobService } from '../src/payments/paymob.service';
 import { PaymobStrategy } from '../src/payments/strategies/paymob.strategy';
 import { StripeStrategy } from '../src/payments/strategies/stripe.strategy';
 import { PrismaService } from '../src/prisma/prisma.service';
@@ -417,6 +418,104 @@ describe('Sandbox payment lifecycle (e2e)', () => {
       expect(row.payment?.status).toBe(PaymentStatus.REFUND_PENDING);
       expect(row.payment?.refundAmount?.toFixed(2)).toBe('195.25');
     } finally {
+      await f.cleanup();
+    }
+  });
+
+  function startPaymob(appointmentId: string, patientId: string) {
+    return request(app.getHttpServer())
+      .post(`${prefix}/payments/paymob/checkout`)
+      .set('Authorization', token(patientId))
+      .send({ appointmentId });
+  }
+
+  it('reports refund pending when the hold expires during checkout inquiry', async () => {
+    const f = await fixture();
+    await prisma.user.update({
+      where: { id: f.patient.id },
+      data: { email: `${f.patient.id}@example.test`, mobile: '+201555500001' },
+    });
+    const inquiry = jest.spyOn(paymob, 'readOrderTransaction');
+    try {
+      await startPaymob(f.appointment.id, f.patient.id).expect(200);
+      const event = paymobEvent(19525);
+      const capture = paymob.verifyCallback(event.body, event.signature);
+      expect(capture).not.toBeNull();
+      inquiry.mockImplementationOnce(async () => {
+        await prisma.appointment.update({
+          where: { id: f.appointment.id },
+          data: { expiresAt: new Date(0) },
+        });
+        return capture;
+      });
+
+      await startPaymob(f.appointment.id, f.patient.id)
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'PAYMENT_REFUND_PENDING' }),
+        );
+      const row = await prisma.appointment.findUniqueOrThrow({
+        where: { id: f.appointment.id },
+        include: { payment: true },
+      });
+      expect(row.status).toBe(AppointmentStatus.EXPIRED);
+      expect(row.payment?.status).toBe(PaymentStatus.REFUND_PENDING);
+    } finally {
+      inquiry.mockRestore();
+      await f.cleanup();
+    }
+  });
+
+  it('queues one full refund when capture arrives after reconciliation marked payment failed', async () => {
+    const f = await fixture();
+    await prisma.user.update({
+      where: { id: f.patient.id },
+      data: { email: `${f.patient.id}@example.test`, mobile: '+201555500001' },
+    });
+    const inquiry = jest
+      .spyOn(paymob, 'readOrderTransaction')
+      .mockResolvedValue(null);
+    try {
+      await startPaymob(f.appointment.id, f.patient.id).expect(200);
+      await prisma.appointment.update({
+        where: { id: f.appointment.id },
+        data: { expiresAt: new Date(0) },
+      });
+      await prisma.payment.update({
+        where: { appointmentId: f.appointment.id },
+        data: { createdAt: new Date(0) },
+      });
+      await app.get(PaymobService).runReconcileBatch();
+      const where = { appointmentId: f.appointment.id };
+      expect((await prisma.payment.findUniqueOrThrow({ where })).status).toBe(
+        PaymentStatus.FAILED,
+      );
+
+      const event = paymobEvent(19525);
+      const deliverCapture = () =>
+        request(app.getHttpServer())
+          .post(`${prefix}/payments/webhooks/paymob`)
+          .query({ hmac: event.signature })
+          .send(event.body)
+          .expect(200);
+      await deliverCapture();
+      const first = await prisma.payment.findUniqueOrThrow({ where });
+      await deliverCapture();
+      const replay = await prisma.payment.findUniqueOrThrow({ where });
+
+      expect(first.status).toBe(PaymentStatus.REFUND_PENDING);
+      expect(first.refundAmount?.toFixed(2)).toBe('195.25');
+      expect(first.failureReason).toBeNull();
+      expect(replay).toEqual(first);
+      expect(
+        (
+          await prisma.appointment.findUniqueOrThrow({
+            where: { id: f.appointment.id },
+          })
+        ).status,
+      ).toBe(AppointmentStatus.EXPIRED);
+    } finally {
+      inquiry.mockRestore();
       await f.cleanup();
     }
   });

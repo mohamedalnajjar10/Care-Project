@@ -68,6 +68,22 @@ export function PaymobCheckoutControl({
     }
   }
 
+  function handleClosedCheckout(problem: unknown): boolean {
+    if (!(problem instanceof RequestError)) return false;
+    if (problem.code === 'ALREADY_PAID') {
+      onVerified?.({ status: 'confirmed', appointmentId });
+    } else if (problem.code === 'PAYMENT_REFUND_PENDING') {
+      setStatusNote(problem.message);
+      onVerified?.({ status: 'refund_pending', appointmentId });
+    } else if (problem.code === 'PAYMENT_CHECKOUT_CLOSED') {
+      setError(problem.message);
+    } else {
+      return false;
+    }
+    onRefresh?.();
+    return true;
+  }
+
   async function startCheckout() {
     if (busy || verifying) return;
     setBusy(true);
@@ -88,12 +104,8 @@ export function PaymobCheckoutControl({
       }
       window.location.assign(parsed.toString());
     } catch (problem: unknown) {
+      if (handleClosedCheckout(problem)) return;
       if (problem instanceof RequestError) {
-        if (problem.code === 'ALREADY_PAID') {
-          onVerified?.({ status: 'confirmed', appointmentId });
-          onRefresh?.();
-          return;
-        }
         if (problem.code === 'PAYMENT_BILLING_DETAILS_REQUIRED') {
           try {
             const profile =
@@ -153,11 +165,7 @@ export function PaymobCheckoutControl({
       }
       window.location.assign(parsed.toString());
     } catch (problem: unknown) {
-      if (problem instanceof RequestError && problem.code === 'ALREADY_PAID') {
-        onVerified?.({ status: 'confirmed', appointmentId });
-        onRefresh?.();
-        return;
-      }
+      if (handleClosedCheckout(problem)) return;
       setError(errorMessage(problem));
     } finally {
       setBusy(false);

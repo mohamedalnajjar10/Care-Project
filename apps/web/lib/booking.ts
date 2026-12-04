@@ -229,6 +229,7 @@ export interface CallStatusResponse {
   eligible: boolean;
   reason: string | null;
   appointmentStatus?: Appointment['status'];
+  appointmentStartsAt: string;
   windowStart: string;
   windowEnd: string;
   peerName?: string | null;

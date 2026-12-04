@@ -47,3 +47,14 @@ refunds with the provider before declaring acceptance complete.
 Local checks cover emulator and test-fixture flows. The acceptance table
 records results from the deployed environment and the actual provider
 accounts used for staging.
+
+## Review an uncertain Paymob refund
+
+After 24 hours an unresolved refund is flagged for operator review and remains
+pending. Find the payment ID in the `paymob_refund_requires_operator_review`
+event. Use its Paymob order and capture references to check the transaction in
+the dashboard. If Paymob confirms that no refund was submitted or is pending,
+use the dashboard to issue the expected refund after verifying the amount.
+Cure continues checking Paymob and records the refund when the captured
+transaction shows the expected refunded amount. Record the outcome without
+including any patient or card details.

@@ -3,7 +3,7 @@ import {
   ApiPropertyOptional,
   getSchemaPath,
 } from '@nestjs/swagger';
-import { CallStatus, CallType } from '@prisma/client';
+import { AppointmentStatus, CallStatus, CallType } from '@prisma/client';
 import { IsEnum } from 'class-validator';
 
 export class StartCallDto {
@@ -107,4 +107,30 @@ export class JoinCallResponseDto {
     ],
   })
   credentials: WebRtcCallCredentialsDto | LiveKitCallCredentialsDto;
+}
+
+export class CallStatusResponseDto {
+  @ApiProperty()
+  eligible!: boolean;
+
+  @ApiProperty({ type: String, nullable: true })
+  reason!: string | null;
+
+  @ApiProperty({ enum: AppointmentStatus })
+  appointmentStatus!: AppointmentStatus;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  appointmentStartsAt!: Date;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  windowStart!: Date;
+
+  @ApiProperty({ type: String, format: 'date-time' })
+  windowEnd!: Date;
+
+  @ApiProperty({ type: String, nullable: true })
+  peerName!: string | null;
+
+  @ApiProperty({ type: CallSessionResponseDto, nullable: true })
+  session!: CallSessionResponseDto | null;
 }

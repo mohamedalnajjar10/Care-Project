@@ -20,11 +20,14 @@ import {
   PaymobVerifyResponseDto,
 } from './dto/paymob-checkout.dto';
 import { minorUnits } from './payment-money';
+import { paymobReconciliationFailures } from './paymob-reconciliation';
 import {
   PaymobRejectedException,
   PaymobStrategy,
 } from './strategies/paymob.strategy';
 
+const refundReviewReason =
+  'Paymob refund submission could not be confirmed. Operator review required.';
 const refundReconcileTimeoutMs = 24 * 60 * 60_000;
 const staleProcessingGraceMs = 2 * 60_000;
 const freshCheckoutSkipMs = 15_000;
@@ -73,20 +76,39 @@ export class PaymobService {
       throw new ConflictException('This payment cannot be started.');
     }
     if (payment.paymobCheckoutUrl) {
-      if (payment.paymobOrderId) {
-        const reconciled = await this.tryCaptureExistingOrder(
+      if (
+        payment.paymobOrderId &&
+        (await this.tryCaptureExistingOrder(
           payment.paymobOrderId,
           payment.id,
           minorUnits(payment.amount),
           payment.currency,
           integrationId,
-        );
-        if (reconciled) {
+        ))
+      ) {
+        const current = await this.prisma.payment.findUnique({
+          where: { id: payment.id },
+          select: verifyPaymentSelect,
+        });
+        if (
+          current?.status === PaymentStatus.COMPLETED &&
+          current.appointment.status === AppointmentStatus.CONFIRMED
+        ) {
           throw new ConflictException({
             code: 'ALREADY_PAID',
             message: 'This appointment is already paid and confirmed.',
           });
         }
+        if (current?.status === PaymentStatus.REFUND_PENDING) {
+          throw new ConflictException({
+            code: 'PAYMENT_REFUND_PENDING',
+            message: 'This payment was received and a refund is pending.',
+          });
+        }
+        throw new ConflictException({
+          code: 'PAYMENT_CHECKOUT_CLOSED',
+          message: 'Checkout is closed. Review the current appointment status.',
+        });
       }
       return { checkoutUrl: payment.paymobCheckoutUrl };
     }
@@ -507,8 +529,8 @@ export class PaymobService {
             data: {
               status: PaymentStatus.FAILED,
               failureReason: tx
-                ? 'Payment declined by gateway.'
-                : 'Checkout expired without payment.',
+                ? paymobReconciliationFailures.declined
+                : paymobReconciliationFailures.expired,
             },
           });
         }
@@ -543,6 +565,7 @@ export class PaymobService {
           where: { id, status: PaymentStatus.REFUND_PENDING },
           data: {
             status: PaymentStatus.REFUNDED,
+            failureReason: null,
             refundedAt: new Date(),
             ...(refundTransactionId ? { refundTransactionId } : {}),
           },
@@ -607,7 +630,10 @@ export class PaymobService {
               } else {
                 await this.prisma.payment.updateMany({
                   where: { id, status: PaymentStatus.REFUND_PENDING },
-                  data: { status: PaymentStatus.REFUND_FAILED },
+                  data: {
+                    status: PaymentStatus.REFUND_FAILED,
+                    failureReason: null,
+                  },
                 });
               }
               continue;
@@ -622,18 +648,6 @@ export class PaymobService {
             capture.refundedAmount === expected
           ) {
             await this.completeRefund(id, expected);
-          } else if (
-            Date.now() - refundSubmittedAt.getTime() >
-            refundReconcileTimeoutMs
-          ) {
-            await this.prisma.payment.updateMany({
-              where: { id, status: PaymentStatus.REFUND_PENDING },
-              data: { status: PaymentStatus.REFUND_FAILED },
-            });
-            this.logger.error({
-              event: 'paymob_refund_failed_timeout',
-              paymentId: id,
-            });
           }
           continue;
         }
@@ -681,6 +695,26 @@ export class PaymobService {
           paymentId: id,
         });
       } finally {
+        if (
+          refundSubmittedAt &&
+          Date.now() - refundSubmittedAt.getTime() > refundReconcileTimeoutMs &&
+          payment.failureReason !== refundReviewReason
+        ) {
+          const review = await this.prisma.payment.updateMany({
+            where: {
+              id,
+              status: PaymentStatus.REFUND_PENDING,
+              failureReason: payment.failureReason,
+            },
+            data: { failureReason: refundReviewReason },
+          });
+          if (review.count) {
+            this.logger.error({
+              event: 'paymob_refund_requires_operator_review',
+              paymentId: id,
+            });
+          }
+        }
         await this.prisma.payment.updateMany({
           where: { id, status: PaymentStatus.REFUND_PENDING },
           data: { updatedAt: new Date() },

@@ -22,6 +22,7 @@ import {
 import { createHash } from 'node:crypto';
 import { PrismaService } from 'src/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { paymobReconciliationFailures } from '../payments/paymob-reconciliation';
 import { minorUnits, refundAmount } from '../payments/payment-money';
 import { ChatService } from '../chat/chat.service';
 import { SettlementsService } from '../settlements/settlements.service';
@@ -1100,6 +1101,12 @@ export class AppointmentsService {
           'Only a confirmed appointment can be completed.',
         );
       }
+      if (dto.status === State.COMPLETED && current.appointmentDate > now) {
+        throw this.conflict(
+          'BOOKING_NOT_STARTED',
+          'This appointment cannot be completed before its scheduled start.',
+        );
+      }
       const outsideRefundWindow =
         current.appointmentDate.getTime() - now.getTime() >=
         patientRefundWindow;
@@ -1404,6 +1411,7 @@ export class AppointmentsService {
           paymobOrderId: true,
           checkoutStartedAt: true,
           completedAt: true,
+          failureReason: true,
         },
       });
       const orderId =
@@ -1426,8 +1434,17 @@ export class AppointmentsService {
           'Could not match the verified payment.',
         );
       }
-      if (payment.completedAt || payment.status !== PaymentStatus.PROCESSING)
+      const latePaymobCapture =
+        capture.method === PaymentMethod.PAYMOB &&
+        payment.status === PaymentStatus.FAILED &&
+        (payment.failureReason === paymobReconciliationFailures.declined ||
+          payment.failureReason === paymobReconciliationFailures.expired);
+      if (
+        payment.completedAt ||
+        (payment.status !== PaymentStatus.PROCESSING && !latePaymobCapture)
+      ) {
         return null;
+      }
 
       const now = await this.now(tx);
       if (appointment.slotId)
@@ -1441,6 +1458,7 @@ export class AppointmentsService {
         select: { slotId: true },
       });
       const canConfirm =
+        !latePaymobCapture &&
         current.status === State.PENDING &&
         !!current.expiresAt &&
         current.expiresAt > now &&
@@ -1450,7 +1468,8 @@ export class AppointmentsService {
       const captured = await tx.payment.updateMany({
         where: {
           id: capture.paymentId,
-          status: PaymentStatus.PROCESSING,
+          status: payment.status,
+          completedAt: null,
           ...(capture.method === PaymentMethod.PAYMOB
             ? {
                 OR: [
@@ -1464,6 +1483,7 @@ export class AppointmentsService {
           transactionId: capture.transactionId,
           ...(canBindPaymobOrder ? { paymobOrderId: capture.orderId } : {}),
           completedAt: now,
+          failureReason: null,
           status: canConfirm
             ? PaymentStatus.COMPLETED
             : PaymentStatus.REFUND_PENDING,

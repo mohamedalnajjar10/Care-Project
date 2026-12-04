@@ -603,6 +603,26 @@ describe('Settlements, Chat, Attachments & Calls (e2e)', () => {
         .post(`${prefix}/appointments/${setup.appointment.id}/complete`)
         .set('Authorization', bearer(setup.patient.id))
         .expect(403);
+      const appointmentWhere = { id: setup.appointment.id };
+      await prisma.appointment.update({
+        where: appointmentWhere,
+        data: { appointmentDate: new Date(Date.now() + 60_000) },
+      });
+      await server
+        .post(`${prefix}/appointments/${setup.appointment.id}/complete`)
+        .set('Authorization', bearer(setup.doctor.id))
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'BOOKING_NOT_STARTED' }),
+        );
+      expect(
+        await prisma.callSession.findUnique({ where: { id: nextCallId } }),
+      ).toMatchObject({ status: 'RINGING' });
+
+      await prisma.appointment.update({
+        where: appointmentWhere,
+        data: { appointmentDate: new Date(Date.now() - 60_000) },
+      });
       await server
         .post(`${prefix}/appointments/${setup.appointment.id}/complete`)
         .set('Authorization', bearer(setup.doctor.id))

@@ -20,6 +20,7 @@ import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { CallsService } from './calls.service';
 import {
+  CallStatusResponseDto,
   JoinCallResponseDto,
   LiveKitCallCredentialsDto,
   StartCallDto,
@@ -37,6 +38,7 @@ export class CallsController {
   constructor(private readonly calls: CallsService) {}
 
   @Get('appointments/:appointmentId')
+  @ApiOkResponse({ type: CallStatusResponseDto })
   @ApiOperation({
     summary: 'Check appointment call eligibility and latest call session',
   })

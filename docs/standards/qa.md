@@ -32,7 +32,7 @@
 ### Layer 1: Unit Tests (`apps/api/src/**/*.spec.ts`)
 Target pure domain rules, edge cases, and boundary values (fast, no external DB):
 - **Equivalence Partitioning & BVA:** Test valid bounds, `min - 1`, `min`, `max`, `max + 1` (e.g., `BOOKING_PENDING_CAP`, `BOOKING_HOLD_MINUTES`, `PaginationQueryDto`, `rating` 0..5, 30-minute slot alignment, 31-day visibility / 90-day publish horizon).
-- **State Machine Transitions:** Test every allowed and forbidden transition (e.g., `PENDING` -> `CANCELLED` allowed; `EXPIRED` -> `CANCELLED` rejected with `409`; `CONFIRMED` past end time -> `COMPLETED` allowed only by the owning doctor).
+- **State Machine Transitions:** Test every allowed and forbidden transition (e.g., `PENDING` -> `CANCELLED` allowed; `EXPIRED` -> `CANCELLED` rejected with `409`; `CONFIRMED` at or after its scheduled start -> `COMPLETED` allowed only by the owning doctor).
 - **Pure Helpers:** Timezone formatting, `normalizeMobile`, `safeDestination`, `parseDirectoryQuery`, `requestHash` canonicalization.
 
 ### Layer 2: API Integration & Concurrency E2E Tests (`apps/api/test/*.e2e-spec.ts`)

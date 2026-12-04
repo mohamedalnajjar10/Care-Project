@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
+  ApiConflictResponse,
   ApiOkResponse,
   ApiOperation,
   ApiTags,
@@ -43,6 +44,10 @@ export class PaymobController {
     summary: 'Start or resume Paymob checkout in Egyptian pounds',
   })
   @ApiOkResponse({ type: PaymobCheckoutResponseDto })
+  @ApiConflictResponse({
+    description:
+      'Includes ALREADY_PAID for a confirmed appointment, PAYMENT_REFUND_PENDING for a capture awaiting refund, and PAYMENT_CHECKOUT_CLOSED when checkout can no longer resume.',
+  })
   checkout(
     @CurrentUser() user: { id: string },
     @Body() input: PaymobCheckoutDto,

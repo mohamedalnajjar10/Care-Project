@@ -248,11 +248,11 @@ describe('PaymobService', () => {
     await service.processRefunds();
     expect(updateMany).toHaveBeenCalledWith({
       where: { id: 'payment', status: PaymentStatus.REFUND_PENDING },
-      data: { status: PaymentStatus.REFUND_FAILED },
+      data: { status: PaymentStatus.REFUND_FAILED, failureReason: null },
     });
   });
 
-  it('marks refund as REFUND_FAILED after 24h reconciliation timeout', async () => {
+  it('flags an unresolved refund for operator review without resubmitting it or declaring failure', async () => {
     findMany.mockResolvedValue([
       {
         id: 'payment',
@@ -261,6 +261,7 @@ describe('PaymobService', () => {
         refundAmount: new Prisma.Decimal('80.00'),
         refundSubmittedAt: new Date(Date.now() - 25 * 60 * 60_000),
         currency: 'EGP',
+        failureReason: null,
       },
     ]);
     readTransaction.mockResolvedValue({
@@ -271,10 +272,19 @@ describe('PaymobService', () => {
       currency: 'EGP',
     });
     await service.processRefunds();
-    expect(updateMany).toHaveBeenCalledWith({
-      where: { id: 'payment', status: PaymentStatus.REFUND_PENDING },
-      data: { status: PaymentStatus.REFUND_FAILED },
+    expect(refund).not.toHaveBeenCalled();
+    const writes = updateMany.mock.calls as [Prisma.PaymentUpdateManyArgs][];
+    expect(writes[0][0].where).toEqual({
+      id: 'payment',
+      status: PaymentStatus.REFUND_PENDING,
+      failureReason: null,
     });
+    expect(writes[0][0].data.failureReason).toContain(
+      'Operator review required',
+    );
+    expect(writes.every(([write]) => write.data.status === undefined)).toBe(
+      true,
+    );
   });
 
   it('acknowledges ignored non-transaction callbacks without recording capture', async () => {

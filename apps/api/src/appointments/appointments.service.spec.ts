@@ -541,12 +541,35 @@ describe('AppointmentsService', () => {
     });
   });
 
+  it('rejects completing a future appointment before mutating the visit or communications', async () => {
+    const futureVisit = {
+      ...baseAppointment,
+      status: State.CONFIRMED,
+      expiresAt: null,
+      appointmentDate: new Date(now.getTime() + 10 * 60_000),
+    };
+    appointmentFindUnique.mockResolvedValueOnce(futureVisit);
+    appointmentFindUniqueOrThrow.mockResolvedValueOnce(futureVisit);
+
+    await expect(
+      service.updateAppointment('doc-user-1', 'app-1', {
+        status: State.COMPLETED,
+      }),
+    ).rejects.toMatchObject({
+      response: { code: 'BOOKING_NOT_STARTED' },
+    });
+    expect(appointmentUpdate).not.toHaveBeenCalled();
+    expect(reservationDeleteMany).not.toHaveBeenCalled();
+    expect(closeAppointmentCallsInTx).not.toHaveBeenCalled();
+    expect(recordConsultationEndedInTx).not.toHaveBeenCalled();
+  });
+
   it('allows the owning doctor to end an active confirmed consultation early, closing calls and chat atomically', async () => {
     const activeVisit = {
       ...baseAppointment,
       status: State.CONFIRMED,
       expiresAt: null,
-      appointmentDate: new Date(now.getTime() + 10 * 60_000),
+      appointmentDate: new Date(now.getTime() - 10 * 60_000),
       payment: {
         id: 'pay-1',
         amount: new Prisma.Decimal('200.00'),

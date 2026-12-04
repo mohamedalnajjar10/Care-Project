@@ -168,6 +168,10 @@ export class AppointmentsController {
     summary:
       'End a confirmed consultation, mark the appointment completed, and close active calls and chat',
   })
+  @ApiConflictResponse({
+    description:
+      'A confirmed appointment can only be completed from its scheduled start.',
+  })
   completeAppointment(
     @CurrentUser() user: Actor,
     @Param('id', ParseUUIDPipe) id: string,

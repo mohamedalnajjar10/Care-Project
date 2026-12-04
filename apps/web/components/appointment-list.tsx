@@ -681,6 +681,7 @@ export function AppointmentList({
                         )
                       )}
                       {doctorView &&
+                        !futureVisit &&
                         ['CONFIRMED', 'RESCHEDULED'].includes(status) && (
                           <button
                             type="button"

@@ -178,6 +178,28 @@ export function CallRoom({
   }, [closePeerConnectionOnly, updatePeerState]);
 
   const session = statusData?.session;
+  const appointmentStartsAt = statusData?.appointmentStartsAt;
+
+  useEffect(() => {
+    if (!isDoctor || !appointmentStartsAt) return;
+    const startsAt = Date.parse(appointmentStartsAt);
+    if (!Number.isFinite(startsAt)) return;
+    let timer: number;
+    function updateAtStart() {
+      const now = Date.now();
+      if (now >= startsAt) {
+        setNowTick(now);
+        return;
+      }
+      timer = window.setTimeout(
+        updateAtStart,
+        Math.min(startsAt - now, 2_147_483_647),
+      );
+    }
+    timer = window.setTimeout(updateAtStart, 0);
+    return () => window.clearTimeout(timer);
+  }, [appointmentStartsAt, isDoctor]);
+
   useEffect(() => {
     if (!session || (session.status !== 'RINGING' && session.status !== 'ACTIVE')) {
       return;
@@ -976,6 +998,7 @@ export function CallRoom({
   const canDoctorEndConsultation = Boolean(
     isDoctor &&
       statusData &&
+      nowTick >= Date.parse(statusData.appointmentStartsAt) &&
       statusData.reason !== 'CALL_APPOINTMENT_ENDED' &&
       (statusData.appointmentStatus === 'CONFIRMED' ||
         statusData.appointmentStatus === 'RESCHEDULED'),

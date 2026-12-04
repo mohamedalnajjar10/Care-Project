@@ -223,6 +223,7 @@ export class CallsService {
       eligible,
       reason,
       appointmentStatus: context.appointment.status,
+      appointmentStartsAt: context.appointment.appointmentDate,
       windowStart: context.windowStart,
       windowEnd: context.windowEnd,
       peerName: context.peerName,
